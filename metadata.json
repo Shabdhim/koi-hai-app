@@ -1,0 +1,6 @@
+{
+  "name": "Koi Hai",
+  "description": "Voice-first Hindi and English emergency help web app for India.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
