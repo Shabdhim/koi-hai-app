@@ -12,11 +12,17 @@ import {
 } from 'lucide-react';
 import { ConfirmedReport } from './components/ConfirmedReport';
 import { EditEmergencyForm } from './components/EditEmergencyForm';
-import { EmergencyCard } from './components/EmergencyCard';
+import { EmergencyCard, VoiceConfirmPhase } from './components/EmergencyCard';
 import { LocationFollowUp } from './components/LocationFollowUp';
 import { ResponderDashboard } from './components/ResponderDashboard';
+import { formatBilingual, getCallerUiStrings } from './data/callerTranslations';
 import { createDelhiDemoRequests, resolveDelhiCoords } from './data/delhiDemoData';
-import { RecordedAudioPayload, useVoiceRecorder } from './hooks/useVoiceRecorder';
+import {
+  RecordedAudioPayload,
+  SpeakTextOptions,
+  StartRecordingOptions,
+  useVoiceRecorder,
+} from './hooks/useVoiceRecorder';
 import {
   DashboardRequest,
   EmergencyReport,
@@ -162,9 +168,24 @@ export default function App() {
   const [callerLocationExample, setCallerLocationExample] = useState('');
   const [pendingRetryInput, setPendingRetryInput] = useState<PendingInput | null>(null);
   const [preservedFollowUpDisplay, setPreservedFollowUpDisplay] = useState<string | null>(null);
+  const [voiceConfirmPhase, setVoiceConfirmPhase] = useState<VoiceConfirmPhase>('idle');
+  const [lastVoiceConfirmHeard, setLastVoiceConfirmHeard] = useState<string | null>(null);
+  const [voiceConfirmNotice, setVoiceConfirmNotice] = useState<string | null>(null);
+  const [voiceConfirmError, setVoiceConfirmError] = useState<string | null>(null);
 
-  const speakTextRef = useRef<(text: string, langCode?: string) => void>(() => {});
+  const speakTextRef = useRef<
+    (text: string, langCode?: string, options?: SpeakTextOptions) => void
+  >(() => {});
+  const startRecordingRef = useRef<(options?: StartRecordingOptions) => Promise<boolean>>(
+    async () => false,
+  );
+  const cancelRecordingRef = useRef<() => void>(() => {});
+  const stopSpeakingRef = useRef<() => void>(() => {});
   const stepRef = useRef<AppStep>(step);
+  const reportRef = useRef<EmergencyReport | null>(report);
+  const referenceIdRef = useRef<string>(referenceId);
+  const voiceConfirmPhaseRef = useRef<VoiceConfirmPhase>(voiceConfirmPhase);
+  const unclearConfirmCountRef = useRef<number>(0);
   const baseTranscriptRef = useRef<string>(baseTranscript);
   const locationAttemptsRef = useRef<number>(locationAttempts);
   const detectedLangRef = useRef<string>(detectedLanguageCode);
@@ -180,6 +201,18 @@ export default function App() {
   useEffect(() => {
     stepRef.current = step;
   }, [step]);
+
+  useEffect(() => {
+    reportRef.current = report;
+  }, [report]);
+
+  useEffect(() => {
+    referenceIdRef.current = referenceId;
+  }, [referenceId]);
+
+  useEffect(() => {
+    voiceConfirmPhaseRef.current = voiceConfirmPhase;
+  }, [voiceConfirmPhase]);
 
   useEffect(() => {
     baseTranscriptRef.current = baseTranscript;
@@ -367,6 +400,338 @@ export default function App() {
     return finalized;
   }, []);
 
+  const resetVoiceConfirmState = useCallback((nextPhase: VoiceConfirmPhase = 'idle') => {
+    voiceConfirmPhaseRef.current = nextPhase;
+    setVoiceConfirmPhase(nextPhase);
+    unclearConfirmCountRef.current = 0;
+    setLastVoiceConfirmHeard(null);
+    setVoiceConfirmNotice(null);
+    setVoiceConfirmError(null);
+  }, []);
+
+  const startConfirmAutoListen = useCallback(async () => {
+    if (stepRef.current !== 'review') return;
+    setVoiceConfirmError(null);
+    voiceConfirmPhaseRef.current = 'listening_confirm';
+    setVoiceConfirmPhase('listening_confirm');
+    const started = await startRecordingRef.current({
+      maxDurationMs: 6000,
+      silenceDurationMs: 1800,
+      silentNoSpeech: true,
+    });
+    if (!started && stepRef.current === 'review') {
+      voiceConfirmPhaseRef.current = 'idle';
+      setVoiceConfirmPhase('idle');
+    }
+  }, []);
+
+  const startCorrectionAutoListen = useCallback(async () => {
+    if (stepRef.current !== 'review') return;
+    setVoiceConfirmError(null);
+    voiceConfirmPhaseRef.current = 'listening_correction';
+    setVoiceConfirmPhase('listening_correction');
+    const started = await startRecordingRef.current({
+      maxDurationMs: 10000,
+      silenceDurationMs: 2000,
+      silentNoSpeech: true,
+    });
+    if (!started && stepRef.current === 'review') {
+      voiceConfirmPhaseRef.current = 'asking_correction';
+      setVoiceConfirmPhase('asking_correction');
+    }
+  }, []);
+
+  const speakSummaryAndAutoListen = useCallback(
+    (targetReport: EmergencyReport) => {
+      resetVoiceConfirmState('waiting_summary');
+      speakTextRef.current(targetReport.spokenSummary, targetReport.detectedLanguageCode, {
+        onFinished: () => {
+          if (stepRef.current === 'review') {
+            void startConfirmAutoListen();
+          }
+        },
+      });
+    },
+    [resetVoiceConfirmState, startConfirmAutoListen],
+  );
+
+  const confirmReportNow = useCallback(
+    (targetReport: EmergencyReport | null) => {
+      cancelRecordingRef.current();
+      stopSpeakingRef.current();
+      resetVoiceConfirmState('idle');
+      setStep('confirmed');
+      stepRef.current = 'confirmed';
+      if (!targetReport) return;
+
+      const currentRefId = referenceIdRef.current;
+      const coords = resolveDelhiCoords(targetReport.location);
+      const newEntry: DashboardRequest = {
+        id: currentRefId,
+        referenceId: currentRefId,
+        needType: targetReport.needType,
+        peopleCount: targetReport.peopleCount,
+        specialCases: targetReport.specialCases,
+        location: targetReport.location,
+        locationNeedsConfirmation: targetReport.locationNeedsConfirmation,
+        urgencyScore: targetReport.urgencyScore,
+        originalTranscript: targetReport.originalTranscript,
+        translation_hi: targetReport.translation_hi?.trim() || undefined,
+        translation_en: targetReport.translation_en?.trim() || undefined,
+        detectedLanguageCode: targetReport.detectedLanguageCode,
+        detectedLanguageName: targetReport.detectedLanguageName,
+        createdAt: new Date().toISOString(),
+        status: 'new',
+        coords,
+      };
+      setSavedRequests((prev) => {
+        const existingIdx = prev.findIndex((item) => item.id === currentRefId);
+        if (existingIdx >= 0) {
+          const updated = [...prev];
+          updated[existingIdx] = {
+            ...newEntry,
+            status: prev[existingIdx].status,
+            createdAt: prev[existingIdx].createdAt,
+          };
+          return updated;
+        }
+        return [newEntry, ...prev];
+      });
+      speakTextRef.current(
+        targetReport.confirmationSpokenMessage,
+        targetReport.detectedLanguageCode,
+      );
+    },
+    [resetVoiceConfirmState],
+  );
+
+  const handleUnclearConfirmReply = useCallback(
+    (heardText?: string) => {
+      if (stepRef.current !== 'review' || !reportRef.current) return;
+      if (heardText && heardText.trim()) {
+        setLastVoiceConfirmHeard(heardText.trim());
+      }
+      const nextCount = unclearConfirmCountRef.current + 1;
+      unclearConfirmCountRef.current = nextCount;
+      const { local, en, isEnglish } = getCallerUiStrings(reportRef.current.detectedLanguageCode);
+
+      if (nextCount < 2) {
+        voiceConfirmPhaseRef.current = 'idle';
+        setVoiceConfirmPhase('idle');
+        setVoiceConfirmNotice(
+          formatBilingual(local.unclearRetryPrompt, en.unclearRetryPrompt, isEnglish),
+        );
+        speakTextRef.current(local.unclearRetryPrompt, reportRef.current.detectedLanguageCode, {
+          onFinished: () => {
+            if (stepRef.current === 'review') {
+              void startConfirmAutoListen();
+            }
+          },
+        });
+      } else {
+        voiceConfirmPhaseRef.current = 'manual_fallback';
+        setVoiceConfirmPhase('manual_fallback');
+        setVoiceConfirmNotice(formatBilingual(local.useButtonsHint, en.useButtonsHint, isEnglish));
+      }
+    },
+    [startConfirmAutoListen],
+  );
+
+  const processVoiceConfirmAnswer = useCallback(
+    async (input: PendingInput) => {
+      if (stepRef.current !== 'review' || !reportRef.current) return;
+      const activeReport = reportRef.current;
+      setVoiceConfirmError(null);
+      setVoiceConfirmNotice(null);
+      voiceConfirmPhaseRef.current = 'checking_confirm';
+      setVoiceConfirmPhase('checking_confirm');
+
+      try {
+        const body =
+          input.kind === 'audio'
+            ? {
+                audioBase64: input.audio.audioBase64,
+                mimeType: input.audio.mimeType,
+                languageCode: activeReport.detectedLanguageCode,
+              }
+            : {
+                transcript: input.text.trim(),
+                languageCode: activeReport.detectedLanguageCode,
+              };
+
+        const response = await fetch('/api/voice-confirm', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+
+        const rawBody = await response.text();
+        const payload = safeParseJsonObject(rawBody);
+        if (stepRef.current !== 'review') return;
+
+        if (payload?.demoMode === true) {
+          setIsDemoMode(true);
+        }
+
+        if (!response.ok || !payload) {
+          throw new Error(
+            typeof payload?.error === 'string' && payload.error.trim()
+              ? payload.error.trim()
+              : FRIENDLY_API_ERROR,
+          );
+        }
+
+        const decision = String(payload.decision || 'unclear').toLowerCase();
+        const heard = typeof payload.transcript === 'string' ? payload.transcript.trim() : '';
+        if (heard) {
+          setLastVoiceConfirmHeard(heard);
+        }
+
+        if (decision === 'yes') {
+          confirmReportNow(reportRef.current);
+          return;
+        }
+
+        if (decision === 'no') {
+          unclearConfirmCountRef.current = 0;
+          voiceConfirmPhaseRef.current = 'asking_correction';
+          setVoiceConfirmPhase('asking_correction');
+          setVoiceConfirmNotice(null);
+          const { local } = getCallerUiStrings(activeReport.detectedLanguageCode);
+          speakTextRef.current(local.whatIsWrongPrompt, activeReport.detectedLanguageCode, {
+            onFinished: () => {
+              if (stepRef.current === 'review') {
+                void startCorrectionAutoListen();
+              }
+            },
+          });
+          return;
+        }
+
+        handleUnclearConfirmReply(heard);
+      } catch (err) {
+        if (stepRef.current !== 'review') return;
+        voiceConfirmPhaseRef.current = 'idle';
+        setVoiceConfirmPhase('idle');
+        setVoiceConfirmError(
+          err instanceof Error && err.message ? err.message : FRIENDLY_API_ERROR,
+        );
+      }
+    },
+    [confirmReportNow, handleUnclearConfirmReply, startCorrectionAutoListen],
+  );
+
+  const processVoiceCorrectionAnswer = useCallback(
+    async (input: PendingInput) => {
+      if (stepRef.current !== 'review' || !reportRef.current) return;
+      const activeReport = reportRef.current;
+      setVoiceConfirmError(null);
+      setVoiceConfirmNotice(null);
+      voiceConfirmPhaseRef.current = 'applying_correction';
+      setVoiceConfirmPhase('applying_correction');
+
+      try {
+        const body =
+          input.kind === 'audio'
+            ? {
+                audioBase64: input.audio.audioBase64,
+                mimeType: input.audio.mimeType,
+                currentReport: activeReport,
+              }
+            : {
+                transcript: input.text.trim(),
+                currentReport: activeReport,
+              };
+
+        const response = await fetch('/api/apply-correction', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+
+        const rawBody = await response.text();
+        const payload = safeParseJsonObject(rawBody);
+        if (stepRef.current !== 'review') return;
+
+        if (payload?.demoMode === true) {
+          setIsDemoMode(true);
+        }
+
+        if (!response.ok || !isValidEmergencyPayload(payload) || !payload) {
+          throw new Error(
+            typeof payload?.error === 'string' && payload.error.trim()
+              ? payload.error.trim()
+              : FRIENDLY_API_ERROR,
+          );
+        }
+
+        const urgencyNum = Math.round(Number(payload.urgencyScore));
+        const urgencyScore = Number.isFinite(urgencyNum)
+          ? Math.min(5, Math.max(1, urgencyNum))
+          : activeReport.urgencyScore;
+
+        const isLocationClear = Boolean(payload.isLocationClear);
+        const updatedReport: EmergencyReport = {
+          needType: payload.needType as NeedType,
+          peopleCount: String(payload.peopleCount),
+          specialCases: String(payload.specialCases || activeReport.specialCases),
+          location: String(payload.location || activeReport.location),
+          isLocationClear,
+          locationNeedsConfirmation: !isLocationClear,
+          urgencyScore,
+          spokenSummary: String(payload.spokenSummary || activeReport.spokenSummary),
+          englishSummary: String(payload.englishSummary || activeReport.englishSummary),
+          originalTranscript: String(payload.transcript || activeReport.originalTranscript),
+          translation_hi:
+            typeof payload.translation_hi === 'string' && payload.translation_hi.trim()
+              ? payload.translation_hi.trim()
+              : activeReport.translation_hi,
+          translation_en:
+            typeof payload.translation_en === 'string' && payload.translation_en.trim()
+              ? payload.translation_en.trim()
+              : activeReport.translation_en,
+          detectedLanguageCode: String(
+            payload.detectedLanguageCode || activeReport.detectedLanguageCode,
+          ),
+          detectedLanguageName: String(
+            payload.detectedLanguageName || activeReport.detectedLanguageName,
+          ),
+          locationFollowUpQuestion: String(
+            payload.locationFollowUpQuestion || activeReport.locationFollowUpQuestion,
+          ),
+          callerLocationExample:
+            typeof payload.callerLocationExample === 'string'
+              ? payload.callerLocationExample.trim()
+              : activeReport.callerLocationExample,
+          confirmationSpokenMessage: String(
+            payload.confirmationSpokenMessage || activeReport.confirmationSpokenMessage,
+          ),
+        };
+
+        setReport(updatedReport);
+        reportRef.current = updatedReport;
+        setBaseTranscript(updatedReport.originalTranscript);
+        baseTranscriptRef.current = updatedReport.originalTranscript;
+
+        speakSummaryAndAutoListen(updatedReport);
+      } catch (err) {
+        if (stepRef.current !== 'review') return;
+        voiceConfirmPhaseRef.current = 'asking_correction';
+        setVoiceConfirmPhase('asking_correction');
+        setVoiceConfirmError(
+          err instanceof Error && err.message ? err.message : FRIENDLY_API_ERROR,
+        );
+      }
+    },
+    [speakSummaryAndAutoListen],
+  );
+
   const processSubmission = useCallback(
     async (input: PendingInput) => {
       if (input.kind === 'text' && !input.text.trim()) return;
@@ -414,7 +779,9 @@ export default function App() {
         setDetectedLanguageName(analyzed.detectedLanguageName);
         setFollowUpQuestion(analyzed.locationFollowUpQuestion);
         setCallerLocationExample(analyzed.callerLocationExample || '');
-        setReferenceId(generateReferenceId());
+        const nextRefId = generateReferenceId();
+        setReferenceId(nextRefId);
+        referenceIdRef.current = nextRefId;
         setPendingRetryInput(null);
         setPreservedFollowUpDisplay(null);
 
@@ -424,14 +791,12 @@ export default function App() {
             locationNeedsConfirmation: false,
           };
           setReport(confirmedLocReport);
+          reportRef.current = confirmedLocReport;
           setStep('review');
           stepRef.current = 'review';
           setLocationAttempts(0);
           locationAttemptsRef.current = 0;
-          speakTextRef.current(
-            confirmedLocReport.spokenSummary,
-            confirmedLocReport.detectedLanguageCode,
-          );
+          speakSummaryAndAutoListen(confirmedLocReport);
           return;
         }
 
@@ -439,6 +804,7 @@ export default function App() {
         if (attemptsSoFar < MAX_LOCATION_FOLLOWUPS) {
           const nextAttempt = attemptsSoFar + 1;
           setReport(analyzed);
+          reportRef.current = analyzed;
           setLocationAttempts(nextAttempt);
           locationAttemptsRef.current = nextAttempt;
           setStep('location_followup');
@@ -450,9 +816,10 @@ export default function App() {
         // Already asked 2 follow-up questions and location is still unclear
         const fallbackCard = finalizeUnconfirmedLocationCard(analyzed);
         setReport(fallbackCard);
+        reportRef.current = fallbackCard;
         setStep('review');
         stepRef.current = 'review';
-        speakTextRef.current(fallbackCard.spokenSummary, fallbackCard.detectedLanguageCode);
+        speakSummaryAndAutoListen(fallbackCard);
       } catch (err) {
         if (
           typeof err === 'object' &&
@@ -474,7 +841,7 @@ export default function App() {
         setIsAnalyzing(false);
       }
     },
-    [finalizeUnconfirmedLocationCard, sendToGemini],
+    [finalizeUnconfirmedLocationCard, sendToGemini, speakSummaryAndAutoListen],
   );
 
   const {
@@ -496,13 +863,53 @@ export default function App() {
   } = useVoiceRecorder({
     silenceDurationMs: 2000,
     onRecordingComplete: (audio) => {
+      if (stepRef.current === 'review') {
+        if (
+          voiceConfirmPhaseRef.current === 'listening_correction' ||
+          voiceConfirmPhaseRef.current === 'asking_correction'
+        ) {
+          void processVoiceCorrectionAnswer({ kind: 'audio', audio });
+        } else {
+          void processVoiceConfirmAnswer({ kind: 'audio', audio });
+        }
+        return;
+      }
       void processSubmission({ kind: 'audio', audio });
+    },
+    onNoSpeech: () => {
+      if (stepRef.current !== 'review') return;
+      if (voiceConfirmPhaseRef.current === 'listening_correction') {
+        voiceConfirmPhaseRef.current = 'asking_correction';
+        setVoiceConfirmPhase('asking_correction');
+        if (reportRef.current) {
+          const { local, en, isEnglish } = getCallerUiStrings(
+            reportRef.current.detectedLanguageCode,
+          );
+          setVoiceConfirmNotice(
+            formatBilingual(local.whatIsWrongPrompt, en.whatIsWrongPrompt, isEnglish),
+          );
+        }
+      } else if (voiceConfirmPhaseRef.current === 'listening_confirm') {
+        handleUnclearConfirmReply();
+      }
     },
   });
 
   useEffect(() => {
     speakTextRef.current = speakText;
   }, [speakText]);
+
+  useEffect(() => {
+    startRecordingRef.current = startRecording;
+  }, [startRecording]);
+
+  useEffect(() => {
+    cancelRecordingRef.current = cancelRecording;
+  }, [cancelRecording]);
+
+  useEffect(() => {
+    stopSpeakingRef.current = stopSpeaking;
+  }, [stopSpeaking]);
 
   const handleMicTap = () => {
     unlockAudio();
@@ -553,53 +960,68 @@ export default function App() {
     setPreservedFollowUpDisplay(null);
     if (!report) {
       setStep('home');
+      stepRef.current = 'home';
       return;
     }
     const fallbackCard = finalizeUnconfirmedLocationCard(report);
     setReport(fallbackCard);
+    reportRef.current = fallbackCard;
     setStep('review');
     stepRef.current = 'review';
-    speakText(fallbackCard.spokenSummary, fallbackCard.detectedLanguageCode);
+    speakSummaryAndAutoListen(fallbackCard);
   };
 
   const handleConfirmYes = () => {
     unlockAudio();
+    confirmReportNow(report);
+  };
+
+  const handleVoiceConfirmMicTap = () => {
+    unlockAudio();
     stopSpeaking();
-    setStep('confirmed');
-    if (report) {
-      const coords = resolveDelhiCoords(report.location);
-      const newEntry: DashboardRequest = {
-        id: referenceId,
-        referenceId,
-        needType: report.needType,
-        peopleCount: report.peopleCount,
-        specialCases: report.specialCases,
-        location: report.location,
-        locationNeedsConfirmation: report.locationNeedsConfirmation,
-        urgencyScore: report.urgencyScore,
-        originalTranscript: report.originalTranscript,
-        translation_hi: report.translation_hi?.trim() || undefined,
-        translation_en: report.translation_en?.trim() || undefined,
-        detectedLanguageCode: report.detectedLanguageCode,
-        detectedLanguageName: report.detectedLanguageName,
-        createdAt: new Date().toISOString(),
-        status: 'new',
-        coords,
-      };
-      setSavedRequests((prev) => {
-        const existingIdx = prev.findIndex((item) => item.id === referenceId);
-        if (existingIdx >= 0) {
-          const updated = [...prev];
-          updated[existingIdx] = {
-            ...newEntry,
-            status: prev[existingIdx].status,
-            createdAt: prev[existingIdx].createdAt,
-          };
-          return updated;
-        }
-        return [newEntry, ...prev];
-      });
-      speakText(report.confirmationSpokenMessage, report.detectedLanguageCode);
+    setVoiceConfirmError(null);
+    if (
+      voiceConfirmPhaseRef.current === 'checking_confirm' ||
+      voiceConfirmPhaseRef.current === 'applying_correction'
+    ) {
+      return;
+    }
+    if (isRecording) {
+      stopRecording();
+      return;
+    }
+    if (
+      voiceConfirmPhaseRef.current === 'asking_correction' ||
+      voiceConfirmPhaseRef.current === 'listening_correction'
+    ) {
+      void startCorrectionAutoListen();
+    } else {
+      void startConfirmAutoListen();
+    }
+  };
+
+  const handleVoiceConfirmTextSubmit = (text: string) => {
+    unlockAudio();
+    cancelRecording();
+    stopSpeaking();
+    setVoiceConfirmError(null);
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (
+      voiceConfirmPhaseRef.current === 'asking_correction' ||
+      voiceConfirmPhaseRef.current === 'listening_correction'
+    ) {
+      void processVoiceCorrectionAnswer({ kind: 'text', text: trimmed });
+    } else {
+      void processVoiceConfirmAnswer({ kind: 'text', text: trimmed });
+    }
+  };
+
+  const handleReviewStopAudio = () => {
+    stopSpeaking();
+    if (stepRef.current === 'review' && voiceConfirmPhaseRef.current === 'waiting_summary') {
+      voiceConfirmPhaseRef.current = 'idle';
+      setVoiceConfirmPhase('idle');
     }
   };
 
@@ -656,6 +1078,7 @@ export default function App() {
   const handleOpenDashboard = () => {
     cancelRecording();
     stopSpeaking();
+    resetVoiceConfirmState('idle');
     setActiveView('dashboard');
   };
 
@@ -664,23 +1087,30 @@ export default function App() {
   };
 
   const handleEditOpen = () => {
+    cancelRecording();
     stopSpeaking();
+    resetVoiceConfirmState('idle');
     setStep('editing');
+    stepRef.current = 'editing';
   };
 
   const handleEditSave = (updated: EmergencyReport) => {
     unlockAudio();
     setReport(updated);
+    reportRef.current = updated;
     setStep('review');
-    speakText(updated.spokenSummary, updated.detectedLanguageCode);
+    stepRef.current = 'review';
+    speakSummaryAndAutoListen(updated);
   };
 
   const handleResetToSpeak = () => {
     cancelRecording();
     stopSpeaking();
+    resetVoiceConfirmState('idle');
     setApiError(null);
     setRecorderError(null);
     setReport(null);
+    reportRef.current = null;
     setDisplayedTranscript('');
     setManualText('');
     setBaseTranscript('');
@@ -1069,11 +1499,25 @@ export default function App() {
               isSpeaking={isSpeaking}
               isLoadingSpeech={isLoadingSpeech}
               ttsUnavailable={ttsUnavailable}
-              onReplayAudio={() => speakText(report.spokenSummary, report.detectedLanguageCode)}
-              onStopAudio={stopSpeaking}
+              voiceConfirmPhase={voiceConfirmPhase}
+              isRecording={isRecording}
+              audioLevel={audioLevel}
+              recordingSeconds={recordingSeconds}
+              isRecorderSupported={isRecorderSupported}
+              isDemoMode={isDemoMode}
+              lastHeardText={lastVoiceConfirmHeard}
+              voiceConfirmNotice={voiceConfirmNotice}
+              voiceConfirmError={voiceConfirmError}
+              onReplayAudio={() => {
+                cancelRecording();
+                speakSummaryAndAutoListen(report);
+              }}
+              onStopAudio={handleReviewStopAudio}
               onConfirmYes={handleConfirmYes}
               onEdit={handleEditOpen}
               onSpeakAgain={handleResetToSpeak}
+              onVoiceConfirmMicTap={handleVoiceConfirmMicTap}
+              onVoiceConfirmTextSubmit={handleVoiceConfirmTextSubmit}
             />
           </div>
         )}
@@ -1083,7 +1527,11 @@ export default function App() {
             <EditEmergencyForm
               report={report}
               onSave={handleEditSave}
-              onCancel={() => setStep('review')}
+              onCancel={() => {
+                resetVoiceConfirmState('idle');
+                setStep('review');
+                stepRef.current = 'review';
+              }}
             />
           </div>
         )}

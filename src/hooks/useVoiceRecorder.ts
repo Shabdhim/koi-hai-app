@@ -7,8 +7,19 @@ export interface RecordedAudioPayload {
 
 interface UseVoiceRecorderOptions {
   onRecordingComplete: (audio: RecordedAudioPayload) => void;
+  onNoSpeech?: () => void;
   silenceDurationMs?: number;
   maxRecordingMs?: number;
+}
+
+export interface StartRecordingOptions {
+  maxDurationMs?: number;
+  silenceDurationMs?: number;
+  silentNoSpeech?: boolean;
+}
+
+export interface SpeakTextOptions {
+  onFinished?: () => void;
 }
 
 function selectSupportedMimeType(): string {
@@ -64,6 +75,7 @@ function getAudioContextCtor(): typeof AudioContext | undefined {
 
 export function useVoiceRecorder({
   onRecordingComplete,
+  onNoSpeech,
   silenceDurationMs = 2000,
   maxRecordingMs = 45000,
 }: UseVoiceRecorderOptions) {
@@ -85,7 +97,9 @@ export function useVoiceRecorder({
   const canceledRef = useRef(false);
   const hasDetectedSpeechRef = useRef(false);
   const audioMonitorActiveRef = useRef(false);
+  const silentNoSpeechRef = useRef(false);
   const onCompleteRef = useRef(onRecordingComplete);
+  const onNoSpeechRef = useRef(onNoSpeech);
 
   // Audio playback refs (pre-unlocked Web Audio API primary + HTMLAudio secondary + speechSynthesis fallback)
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
@@ -95,10 +109,15 @@ export function useVoiceRecorder({
   const audioUrlRef = useRef<string | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speakSeqRef = useRef(0);
+  const speechFinishedCallbackRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     onCompleteRef.current = onRecordingComplete;
   }, [onRecordingComplete]);
+
+  useEffect(() => {
+    onNoSpeechRef.current = onNoSpeech;
+  }, [onNoSpeech]);
 
   const isRecorderSupported =
     typeof window !== 'undefined' &&
@@ -202,8 +221,22 @@ export function useVoiceRecorder({
     }
   }, []);
 
+  const notifySpeechFinished = useCallback((seqId: number) => {
+    if (speakSeqRef.current !== seqId) return;
+    const cb = speechFinishedCallbackRef.current;
+    speechFinishedCallbackRef.current = null;
+    if (cb) {
+      window.setTimeout(() => {
+        if (speakSeqRef.current === seqId) {
+          cb();
+        }
+      }, 150);
+    }
+  }, []);
+
   const stopSpeaking = useCallback(() => {
     speakSeqRef.current += 1;
+    speechFinishedCallbackRef.current = null;
     if (ttsAbortRef.current) {
       ttsAbortRef.current.abort();
       ttsAbortRef.current = null;
@@ -250,6 +283,7 @@ export function useVoiceRecorder({
           if (!started && speakSeqRef.current === seqId) {
             setIsSpeaking(false);
             setTtsUnavailable(true);
+            notifySpeechFinished(seqId);
           }
         }, 2500);
 
@@ -266,6 +300,7 @@ export function useVoiceRecorder({
           window.clearTimeout(startTimeout);
           if (speakSeqRef.current === seqId) {
             setIsSpeaking(false);
+            notifySpeechFinished(seqId);
           }
         };
         utterance.onerror = () => {
@@ -273,6 +308,7 @@ export function useVoiceRecorder({
           if (speakSeqRef.current === seqId) {
             setIsSpeaking(false);
             setTtsUnavailable(true);
+            notifySpeechFinished(seqId);
           }
         };
 
@@ -282,7 +318,7 @@ export function useVoiceRecorder({
         return false;
       }
     },
-    [isSynthesisSupported],
+    [isSynthesisSupported, notifySpeechFinished],
   );
 
   const playViaWebAudio = useCallback(
@@ -318,6 +354,7 @@ export function useVoiceRecorder({
           }
           if (speakSeqRef.current === seqId) {
             setIsSpeaking(false);
+            notifySpeechFinished(seqId);
           }
         };
 
@@ -330,7 +367,7 @@ export function useVoiceRecorder({
         return false;
       }
     },
-    [],
+    [notifySpeechFinished],
   );
 
   const playViaHtmlAudio = useCallback(
@@ -363,6 +400,7 @@ export function useVoiceRecorder({
           if (speakSeqRef.current === seqId) {
             setIsSpeaking(false);
             cleanupPlaybackResources();
+            notifySpeechFinished(seqId);
           }
         };
         audio.onerror = () => {
@@ -373,6 +411,7 @@ export function useVoiceRecorder({
             const fellBack = speakWithBrowserFallback(cleaned, langCode, seqId);
             if (!fellBack) {
               setTtsUnavailable(true);
+              notifySpeechFinished(seqId);
             }
           }
         };
@@ -387,17 +426,18 @@ export function useVoiceRecorder({
         return false;
       }
     },
-    [cleanupPlaybackResources, speakWithBrowserFallback],
+    [cleanupPlaybackResources, notifySpeechFinished, speakWithBrowserFallback],
   );
 
   const speakText = useCallback(
-    async (text: string, langCode = 'hi-IN') => {
+    async (text: string, langCode = 'hi-IN', options?: SpeakTextOptions) => {
       const cleaned = text.trim();
       if (!cleaned) return;
 
       // Advance sequence ID FIRST so any teardown from previous playback is ignored
       const seqId = speakSeqRef.current + 1;
       speakSeqRef.current = seqId;
+      speechFinishedCallbackRef.current = options?.onFinished ?? null;
 
       if (ttsAbortRef.current) {
         ttsAbortRef.current.abort();
@@ -478,11 +518,13 @@ export function useVoiceRecorder({
       if (!fallbackStarted) {
         setIsSpeaking(false);
         setTtsUnavailable(true);
+        notifySpeechFinished(seqId);
       }
     },
     [
       cleanupPlaybackResources,
       isSynthesisSupported,
+      notifySpeechFinished,
       playViaHtmlAudio,
       playViaWebAudio,
       speakWithBrowserFallback,
@@ -541,16 +583,22 @@ export function useVoiceRecorder({
     }
   }, [cleanupAudioResources]);
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async (options?: StartRecordingOptions): Promise<boolean> => {
+    const effectiveMaxMs = options?.maxDurationMs ?? maxRecordingMs;
+    const effectiveSilenceMs = options?.silenceDurationMs ?? silenceDurationMs;
+    silentNoSpeechRef.current = Boolean(options?.silentNoSpeech);
+
     setRecorderError(null);
     unlockAudio();
     stopSpeaking();
 
     if (!isRecorderSupported) {
-      setRecorderError(
-        'इस ब्राउज़र में माइक रिकॉर्डिंग उपलब्ध नहीं है। कृपया नीचे लिखकर बताएं। / Voice recording is not supported in this browser. Please type instead.',
-      );
-      return;
+      if (!silentNoSpeechRef.current) {
+        setRecorderError(
+          'इस ब्राउज़र में माइक रिकॉर्डिंग उपलब्ध नहीं है। कृपया नीचे लिखकर बताएं। / Voice recording is not supported in this browser. Please type instead.',
+        );
+      }
+      return false;
     }
 
     try {
@@ -582,15 +630,18 @@ export function useVoiceRecorder({
       recorder.onerror = () => {
         cleanupAudioResources();
         setIsRecording(false);
-        setRecorderError(
-          'रिकॉर्डिंग में समस्या आई। कृपया दोबारा बोलें या लिखें। / Recording error occurred. Please try again or type instead.',
-        );
+        if (!silentNoSpeechRef.current) {
+          setRecorderError(
+            'रिकॉर्डिंग में समस्या आई। कृपया दोबारा बोलें या लिखें। / Recording error occurred. Please try again or type instead.',
+          );
+        }
       };
 
       recorder.onstop = async () => {
         const wasCanceled = canceledRef.current;
         const heardSpeech = hasDetectedSpeechRef.current;
         const monitorWasActive = audioMonitorActiveRef.current;
+        const isSilentNoSpeech = silentNoSpeechRef.current;
         const mimeType = recorder.mimeType || selectedMime || 'audio/webm';
         const recordedChunks = [...chunksRef.current];
         chunksRef.current = [];
@@ -606,9 +657,13 @@ export function useVoiceRecorder({
 
         const audioBlob = new Blob(recordedChunks, { type: mimeType });
         if (audioBlob.size < 400 || (monitorWasActive && !heardSpeech)) {
-          setRecorderError(
-            'कोई आवाज़ सुनाई नहीं दी। कृपया बटन दबाकर स्पष्ट बोलें। / No voice heard. Please tap the mic and speak clearly.',
-          );
+          if (isSilentNoSpeech) {
+            onNoSpeechRef.current?.();
+          } else {
+            setRecorderError(
+              'कोई आवाज़ सुनाई नहीं दी। कृपया बटन दबाकर स्पष्ट बोलें। / No voice heard. Please tap the mic and speak clearly.',
+            );
+          }
           return;
         }
 
@@ -616,9 +671,13 @@ export function useVoiceRecorder({
           const audioBase64 = await blobToBase64(audioBlob);
           onCompleteRef.current({ audioBase64, mimeType });
         } catch {
-          setRecorderError(
-            'ऑडियो पढ़ने में समस्या आई। कृपया दोबारा बोलें या लिखें। / Could not process recording. Please try again or type.',
-          );
+          if (isSilentNoSpeech) {
+            onNoSpeechRef.current?.();
+          } else {
+            setRecorderError(
+              'ऑडियो पढ़ने में समस्या आई। कृपया दोबारा बोलें या लिखें। / Could not process recording. Please try again or type.',
+            );
+          }
         }
       };
 
@@ -639,7 +698,7 @@ export function useVoiceRecorder({
           const recordingStartedAt = performance.now();
           const SPEECH_THRESHOLD = 0.02;
           const SILENCE_THRESHOLD = 0.015;
-          const INITIAL_NO_SPEECH_TIMEOUT_MS = 9000;
+          const INITIAL_NO_SPEECH_TIMEOUT_MS = Math.min(9000, effectiveMaxMs);
 
           const monitorVolume = () => {
             if (!mediaRecorderRef.current || mediaRecorderRef.current.state !== 'recording') {
@@ -662,7 +721,7 @@ export function useVoiceRecorder({
             } else if (hasDetectedSpeechRef.current && rms < SILENCE_THRESHOLD) {
               if (silenceStartAt === null) {
                 silenceStartAt = now;
-              } else if (now - silenceStartAt >= silenceDurationMs) {
+              } else if (now - silenceStartAt >= effectiveSilenceMs) {
                 stopRecording();
                 return;
               }
@@ -690,27 +749,31 @@ export function useVoiceRecorder({
 
       maxTimerIdRef.current = window.setTimeout(() => {
         stopRecording();
-      }, maxRecordingMs);
+      }, effectiveMaxMs);
 
       recorder.start(250);
       setIsRecording(true);
+      return true;
     } catch (err) {
       cleanupAudioResources();
       setIsRecording(false);
-      const errName = err instanceof DOMException ? err.name : '';
-      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        setRecorderError(
-          'माइक्रोफोन की अनुमति नहीं मिली। कृपया अनुमति दें या नीचे लिखें। / Microphone permission denied. Please allow access or type instead.',
-        );
-      } else if (errName === 'NotFoundError') {
-        setRecorderError(
-          'माइक्रोफोन नहीं मिला। कृपया नीचे लिखकर बताएं। / No microphone found. Please type instead.',
-        );
-      } else {
-        setRecorderError(
-          'माइक्रोफोन शुरू नहीं हो सका। कृपया दोबारा दबाएं या नीचे लिखें। / Could not start microphone. Please try again or type instead.',
-        );
+      if (!silentNoSpeechRef.current) {
+        const errName = err instanceof DOMException ? err.name : '';
+        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+          setRecorderError(
+            'माइक्रोफोन की अनुमति नहीं मिली। कृपया अनुमति दें या नीचे लिखें। / Microphone permission denied. Please allow access or type instead.',
+          );
+        } else if (errName === 'NotFoundError') {
+          setRecorderError(
+            'माइक्रोफोन नहीं मिला। कृपया नीचे लिखकर बताएं। / No microphone found. Please type instead.',
+          );
+        } else {
+          setRecorderError(
+            'माइक्रोफोन शुरू नहीं हो सका। कृपया दोबारा दबाएं या नीचे लिखें। / Could not start microphone. Please try again or type instead.',
+          );
+        }
       }
+      return false;
     }
   }, [
     cleanupAudioResources,

@@ -1292,6 +1292,683 @@ async function startServer() {
     }
   });
 
+  type ConfirmDecision = 'yes' | 'no' | 'unclear';
+
+  function matchConfirmationIntent(rawText: string): ConfirmDecision {
+    const cleaned = rawText
+      .trim()
+      .toLowerCase()
+      .replace(/[.,!?।|"'“”()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return 'unclear';
+
+    const tokens = new Set(cleaned.split(' '));
+
+    // Check explicit NO phrases and words FIRST (so "sahi nahi hai" / "not right" maps to NO, not YES)
+    const noPhrases = [
+      'sahi nahi',
+      'sahi nahin',
+      'theek nahi',
+      'thik nahi',
+      'not right',
+      'not correct',
+      'सही नहीं',
+      'ठीक नहीं',
+      'சரி இல்லை',
+      'சரியில்லை',
+      'गलत है',
+      'galat hai',
+    ];
+    if (noPhrases.some((p) => cleaned.includes(p))) {
+      return 'no';
+    }
+
+    const noExactWords = [
+      'nahin',
+      'nahi',
+      'naa',
+      'na',
+      'no',
+      'nope',
+      'nah',
+      'galat',
+      'ghalat',
+      'wrong',
+      'incorrect',
+      'change',
+      'edit',
+      'badlo',
+      'illai',
+      'illa',
+      'thavaru',
+      'thappu',
+      'नहीं',
+      'नही',
+      'ना',
+      'गलत',
+      'ग़लत',
+      'बदलो',
+      'இல்லை',
+      'இல்ல',
+      'தவறு',
+      'தப்பு',
+      'না',
+      'ভুল',
+      'కాదు',
+      'తప్పు',
+      'नाही',
+      'चुकीचे',
+      'ના',
+      'ખોટું',
+      'ಇಲ್ಲ',
+      'ತಪ್ಪು',
+      'അല്ല',
+      'തെറ്റ്',
+      'ਨਹੀਂ',
+      'ਗਲਤ',
+      'نہیں',
+      'غلط',
+    ];
+    if (noExactWords.some((w) => tokens.has(w))) {
+      return 'no';
+    }
+
+    const yesPhrases = [
+      'sahi hai',
+      'theek hai',
+      'thik hai',
+      'ji haan',
+      'ji ha',
+      'yes correct',
+      'all good',
+      'सही है',
+      'ठीक है',
+      'जी हाँ',
+      'जी हां',
+      'சரி தான்',
+      'சரிதான்',
+      'ঠিক আছে',
+      'ਠੀਕ ਹੈ',
+      'ٹھیک ہے',
+    ];
+    if (yesPhrases.some((p) => cleaned.includes(p))) {
+      return 'yes';
+    }
+
+    const yesExactWords = [
+      'haan',
+      'haa',
+      'ha',
+      'han',
+      'ji',
+      'sahi',
+      'theek',
+      'thik',
+      'bilkul',
+      'pakka',
+      'yes',
+      'yeah',
+      'yep',
+      'yup',
+      'correct',
+      'right',
+      'ok',
+      'okay',
+      'confirm',
+      'confirmed',
+      'aam',
+      'aama',
+      'aamaam',
+      'sari',
+      'seri',
+      'हाँ',
+      'हां',
+      'हा',
+      'जी',
+      'सही',
+      'ठीक',
+      'बिल्कुल',
+      'पक्का',
+      'ஆம்',
+      'ஆமா',
+      'ஆமாம்',
+      'சரி',
+      'சரியானது',
+      'হ্যাঁ',
+      'అవును',
+      'సరి',
+      'होय',
+      'बरोबर',
+      'હા',
+      'બરાબર',
+      'ಹೌದು',
+      'ಸರಿ',
+      'അതെ',
+      'ശരി',
+      'ਹਾਂ',
+      'ہاں',
+    ];
+    if (yesExactWords.some((w) => tokens.has(w))) {
+      return 'yes';
+    }
+
+    return 'unclear';
+  }
+
+  const VOICE_CONFIRM_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+      transcript: {
+        type: Type.STRING,
+        description: 'Exact verbatim transcription of what the caller said in their spoken language.',
+      },
+      decision: {
+        type: Type.STRING,
+        description:
+          'Must be strictly one of: "yes" (caller confirms details are correct: e.g. haan, ha, sahi hai, yes, theek hai, ஆம், சரி), "no" (caller says something is wrong/needs change: e.g. nahin, no, galat, இல்லை), or "unclear" (inaudible, ambiguous, or unrelated).',
+      },
+    },
+    required: ['transcript', 'decision'],
+  };
+
+  app.post('/api/voice-confirm', async (req, res) => {
+    try {
+      const rawTranscript =
+        typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
+      const audioBase64 =
+        typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+      const rawMimeType =
+        typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
+      const languageCode =
+        typeof req.body?.languageCode === 'string' ? req.body.languageCode.trim() : 'hi-IN';
+
+      if (!rawTranscript && !audioBase64) {
+        res.status(400).json({ decision: 'unclear', transcript: '' });
+        return;
+      }
+
+      // Fast path: if text was supplied and matches simple YES/NO words directly, return immediately
+      if (rawTranscript) {
+        const directMatch = matchConfirmationIntent(rawTranscript);
+        if (directMatch !== 'unclear' || !isGeminiConfigured()) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.json({
+            decision: directMatch,
+            transcript: rawTranscript,
+            demoMode: !isGeminiConfigured(),
+          });
+          return;
+        }
+      }
+
+      // Demo Mode without GEMINI_API_KEY
+      if (!isGeminiConfigured()) {
+        const isTamil = languageCode.toLowerCase().startsWith('ta');
+        const demoTranscript = rawTranscript || (isTamil ? 'ஆம், சரி' : 'हाँ, सही है');
+        const decision = rawTranscript ? matchConfirmationIntent(rawTranscript) : 'yes';
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.json({
+          decision,
+          transcript: demoTranscript,
+          demoMode: true,
+        });
+        return;
+      }
+
+      const ai = getAiClient();
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
+        [];
+      if (audioBase64) {
+        const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, '');
+        parts.push({
+          inlineData: {
+            mimeType: normalizeAudioMimeType(rawMimeType),
+            data: cleanBase64,
+          },
+        });
+      }
+      parts.push({
+        text: audioBase64
+          ? `The caller (language: ${languageCode}) was asked "Is this emergency summary correct?". Transcribe what they said verbatim in their language and classify decision as "yes", "no", or "unclear". Treat haan, ha, sahi hai, yes, theek hai, ஆம், சரி as "yes". Treat nahin, no, galat, இல்லை, wrong as "no".`
+          : `The caller (language: ${languageCode}) answered "${rawTranscript}" when asked "Is this emergency summary correct?". Classify decision as "yes", "no", or "unclear".`,
+      });
+
+      const attempts = [
+        { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 9000, backoffMs: 250 },
+        { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 9000, backoffMs: 600 },
+        { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 10000, backoffMs: 0 },
+      ];
+
+      let parsed: { transcript?: string; decision?: string } | null = null;
+      let lastError: unknown;
+      for (let i = 0; i < attempts.length; i += 1) {
+        const attempt = attempts[i];
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: attempt.model,
+              contents: { parts },
+              config: {
+                systemInstruction:
+                  'Classify an Indian emergency caller confirmation reply strictly as JSON with transcript and decision ("yes", "no", or "unclear").',
+                ...(attempt.useLowThinking
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                responseMimeType: 'application/json',
+                responseSchema: VOICE_CONFIRM_SCHEMA,
+              },
+            }),
+            attempt.timeoutMs,
+            attempt.model,
+          );
+
+          const rawJson = (response.text ?? '').trim();
+          const start = rawJson.indexOf('{');
+          const end = rawJson.lastIndexOf('}');
+          if (start >= 0 && end > start) {
+            parsed = JSON.parse(rawJson.slice(start, end + 1)) as {
+              transcript?: string;
+              decision?: string;
+            };
+            break;
+          }
+        } catch (err) {
+          lastError = err;
+          if (i < attempts.length - 1 && attempt.backoffMs > 0) {
+            await new Promise((r) => setTimeout(r, attempt.backoffMs));
+          }
+        }
+      }
+
+      if (!parsed) {
+        throw lastError || new Error('Could not classify voice confirmation');
+      }
+
+      const transcript = String(parsed.transcript || rawTranscript || '').trim();
+      const keywordMatch = matchConfirmationIntent(transcript);
+      const rawModelDecision = String(parsed.decision || '').trim().toLowerCase();
+      let decision: ConfirmDecision = 'unclear';
+      if (keywordMatch !== 'unclear') {
+        decision = keywordMatch;
+      } else if (rawModelDecision === 'yes' || rawModelDecision === 'no') {
+        decision = rawModelDecision;
+      }
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.json({ decision, transcript });
+    } catch (error) {
+      console.error('Error classifying voice confirmation:', error);
+      const formatted = formatUpstreamApiError(error);
+      res.status(formatted.status).json({ error: formatted.error });
+    }
+  });
+
+  function applyDemoCorrection(
+    currentReport: Record<string, unknown>,
+    rawTranscript: string,
+  ): EmergencyAnalysis & { correctionTranscript: string; demoMode: true } {
+    const langCode = String(currentReport.detectedLanguageCode || 'hi-IN');
+    const langName = String(currentReport.detectedLanguageName || 'हिंदी · Hindi');
+    const isTamil = langCode.toLowerCase().startsWith('ta');
+    const isEnglish = langCode.toLowerCase().startsWith('en');
+
+    let needType: NeedType = VALID_NEED_TYPES.includes(currentReport.needType as NeedType)
+      ? (currentReport.needType as NeedType)
+      : 'rescue';
+    let peopleCount = String(currentReport.peopleCount || '1');
+    let specialCases = String(
+      currentReport.specialCases || 'कोई विशेष मामला नहीं / None mentioned',
+    );
+    let location = String(currentReport.location || 'स्थान नहीं बताया / Not mentioned');
+    let urgencyScore = Number(currentReport.urgencyScore) || 4;
+    const origTranscript = String(currentReport.originalTranscript || '');
+
+    const correctionText =
+      rawTranscript.trim() ||
+      (isTamil ? 'ஆறு பேர் சிக்கியுள்ளோம்' : 'हम छह लोग हैं');
+    const lower = correctionText.toLowerCase();
+    let updatedSomething = false;
+
+    // 1. Check for location correction
+    const locMatch = extractDemoLocation(correctionText);
+    if (locMatch) {
+      location = locMatch;
+      updatedSomething = true;
+    }
+
+    // 2. Check for people count correction (digits, Hindi/Tamil/English number words, or "many")
+    const wordToNum: Record<string, string> = {
+      one: '1',
+      ek: '1',
+      एक: '1',
+      ஒன்று: '1',
+      ஒரு: '1',
+      two: '2',
+      do: '2',
+      दो: '2',
+      இரண்டு: '2',
+      three: '3',
+      teen: '3',
+      तीन: '3',
+      மூன்று: '3',
+      four: '4',
+      chaar: '4',
+      char: '4',
+      चार: '4',
+      நான்கு: '4',
+      five: '5',
+      paanch: '5',
+      panch: '5',
+      पांच: '5',
+      पाँच: '5',
+      ஐந்து: '5',
+      six: '6',
+      chhe: '6',
+      che: '6',
+      छह: '6',
+      ஆறு: '6',
+      seven: '7',
+      saat: '7',
+      सात: '7',
+      ஏழு: '7',
+      eight: '8',
+      aath: '8',
+      आठ: '8',
+      எட்டு: '8',
+      nine: '9',
+      nau: '9',
+      नौ: '9',
+      ஒன்பது: '9',
+      ten: '10',
+      das: '10',
+      दस: '10',
+      பத்து: '10',
+    };
+    const digitMatch = correctionText.match(/\b(\d{1,3})\b/);
+    const manyMatch = /(bahut saare|bahut sare|kai log|kaafi log|so many|many people|many|बहुत सारे|कई लोग|நிறைய பேர்|பலர்)/i.test(
+      correctionText,
+    );
+    if (manyMatch) {
+      const normalized = normalizePeopleCountAndUrgency(
+        'many',
+        correctionText,
+        needType,
+        urgencyScore,
+      );
+      peopleCount = normalized.peopleCount;
+      urgencyScore = normalized.urgencyScore;
+      updatedSomething = true;
+    } else if (digitMatch) {
+      const normalized = normalizePeopleCountAndUrgency(
+        digitMatch[1],
+        correctionText,
+        needType,
+        urgencyScore,
+      );
+      peopleCount = normalized.peopleCount;
+      urgencyScore = normalized.urgencyScore;
+      updatedSomething = true;
+    } else {
+      for (const [word, num] of Object.entries(wordToNum)) {
+        if (lower.includes(word)) {
+          const normalized = normalizePeopleCountAndUrgency(
+            num,
+            correctionText,
+            needType,
+            urgencyScore,
+          );
+          peopleCount = normalized.peopleCount;
+          urgencyScore = normalized.urgencyScore;
+          updatedSomething = true;
+          break;
+        }
+      }
+    }
+
+    // 3. Check for need type correction
+    if (/(medical|ambulance|doctor|hospital|दवाई|डॉक्टर|एंबुलेंस|ஆம்புலன்ஸ்|மருத்துவ)/i.test(lower)) {
+      needType = 'medical';
+      updatedSomething = true;
+    } else if (/(food|khana|ration|खाना|भोजन|உணவு)/i.test(lower)) {
+      needType = 'food';
+      updatedSomething = true;
+    } else if (/(drinking water|water|paani|पानी|தண்ணீர்)/i.test(lower) && !/(flood|बाढ़|வெள்ள)/i.test(lower)) {
+      needType = 'water';
+      updatedSomething = true;
+    } else if (/(shelter|sharan|camp|आश्रय|तंबू|தங்குமிடம்)/i.test(lower)) {
+      needType = 'shelter';
+      updatedSomething = true;
+    } else if (/(police|पुलिस|காவல்துறை)/i.test(lower)) {
+      needType = 'police';
+      updatedSomething = true;
+    } else if (/(rescue|flood|trapped|बचाव|बाढ़|மீட்பு)/i.test(lower)) {
+      needType = 'rescue';
+      updatedSomething = true;
+    }
+
+    // 4. Check for special cases correction
+    if (/(baby|child|baccha|bacche|बच्चा|बच्चे|குழந்தை)/i.test(lower)) {
+      specialCases = 'छोटे बच्चे / Small children';
+      updatedSomething = true;
+    } else if (/(elderly|old|bujurg|dadi|dada|बुजुर्ग|दादी|பாட்டி|வயதான)/i.test(lower)) {
+      specialCases = 'बुजुर्ग व्यक्ति / Elderly person';
+      updatedSomething = true;
+    } else if (/(pregnant|garbhvati|गर्भवती|கர்ப்பிணி)/i.test(lower)) {
+      specialCases = 'गर्भवती महिला / Pregnant woman';
+      updatedSomething = true;
+    } else if (/(injured|bleeding|ghayal|घायल|चोट|காயம்)/i.test(lower)) {
+      specialCases = 'घायल व्यक्ति / Injured person';
+      updatedSomething = true;
+    }
+
+    // If audio/unrecognized correction came in Demo Mode, update location if text was typed
+    // or increment peopleCount by 1 so the caller clearly sees only one detail updated.
+    if (!updatedSomething) {
+      if (rawTranscript.trim() && !/[\u0B80-\u0BFF]/.test(rawTranscript.trim())) {
+        location = `${rawTranscript.trim()} / ${rawTranscript.trim()}`;
+      } else {
+        const curNum = parseInt(peopleCount, 10);
+        peopleCount = String(Number.isFinite(curNum) ? curNum + 1 : 5);
+      }
+    }
+
+    const isLocationClear = !isLocationPlaceholder(location);
+    const locHi = location.split('/')[0].trim();
+    const locEn = (location.split('/')[1] || location).trim();
+
+    const needLabelMap: Record<NeedType, { hi: string; en: string; ta: string }> = {
+      rescue: { hi: 'बचाव', en: 'Rescue', ta: 'மீட்பு உதவி' },
+      medical: { hi: 'मेडिकल सहायता', en: 'Medical help', ta: 'மருத்துவ உதவி' },
+      food: { hi: 'खाना', en: 'Food', ta: 'உணவு உதவி' },
+      water: { hi: 'पानी', en: 'Water', ta: 'தண்ணீர் உதவி' },
+      shelter: { hi: 'आश्रय', en: 'Shelter', ta: 'தங்குமிடம்' },
+      police: { hi: 'पुलिस सहायता', en: 'Police help', ta: 'காவல்துறை உதவி' },
+    };
+    const needMeta = needLabelMap[needType];
+
+    const spokenSummary = isTamil
+      ? `புதுப்பிக்கப்பட்ட தகவல்: ${needMeta.ta}, ${peopleCount} பேர், இடம்: ${locEn}. இந்தத் தகவல் சரியானதா?`
+      : isEnglish
+        ? `Updated summary: ${needMeta.en} needed for ${peopleCount} people at ${locEn}. Is this correct?`
+        : `अपडेट की गई जानकारी: आपको ${needMeta.hi} चाहिए, ${peopleCount} लोग हैं, स्थान ${locHi}। क्या यह जानकारी सही है?`;
+
+    const englishSummary = `Updated summary: ${needMeta.en} needed for ${peopleCount} people (${specialCases.split('/').pop()?.trim() || 'none'}) at ${locEn}. Is this correct?`;
+
+    const updatedOriginal = origTranscript
+      ? `${origTranscript} | ${correctionText}`
+      : correctionText;
+
+    return {
+      demoMode: true,
+      correctionTranscript: correctionText,
+      transcript: updatedOriginal,
+      translation_hi: String(currentReport.translation_hi || '').trim()
+        ? `${String(currentReport.translation_hi).trim()} (अपडेट: ${peopleCount} लोग, स्थान ${locHi})`
+        : `${needMeta.hi} चाहिए, ${peopleCount} लोग, स्थान ${locHi}।`,
+      translation_en: String(currentReport.translation_en || '').trim()
+        ? `${String(currentReport.translation_en).trim()} (Updated: ${peopleCount} people, location ${locEn})`
+        : `${needMeta.en} needed for ${peopleCount} people at ${locEn}.`,
+      detectedLanguageCode: langCode,
+      detectedLanguageName: langName,
+      needType,
+      peopleCount,
+      specialCases,
+      location,
+      isLocationClear,
+      urgencyScore: Math.min(5, Math.max(1, urgencyScore)),
+      spokenSummary,
+      englishSummary,
+      locationFollowUpQuestion: String(
+        currentReport.locationFollowUpQuestion || DEFAULT_HINDI_FOLLOWUP,
+      ),
+      callerLocationExample: String(currentReport.callerLocationExample || ''),
+      confirmationSpokenMessage: String(
+        currentReport.confirmationSpokenMessage || DEFAULT_HINDI_CONFIRM,
+      ),
+    };
+  }
+
+  app.post('/api/apply-correction', async (req, res) => {
+    try {
+      const rawTranscript =
+        typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
+      const audioBase64 =
+        typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64.trim() : '';
+      const rawMimeType =
+        typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/webm';
+      const currentReport =
+        req.body?.currentReport && typeof req.body.currentReport === 'object'
+          ? (req.body.currentReport as Record<string, unknown>)
+          : null;
+
+      if (!currentReport || (!rawTranscript && !audioBase64)) {
+        res.status(400).json({ error: FRIENDLY_ERROR });
+        return;
+      }
+
+      if (!isGeminiConfigured()) {
+        const updated = applyDemoCorrection(currentReport, rawTranscript);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.json(updated);
+        return;
+      }
+
+      const ai = getAiClient();
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
+        [];
+      if (audioBase64) {
+        const cleanBase64 = audioBase64.replace(/^data:[^;]+;base64,/, '');
+        parts.push({
+          inlineData: {
+            mimeType: normalizeAudioMimeType(rawMimeType),
+            data: cleanBase64,
+          },
+        });
+      }
+
+      const langCode = String(currentReport.detectedLanguageCode || 'hi-IN');
+      const currentSummaryJson = JSON.stringify({
+        needType: currentReport.needType,
+        peopleCount: currentReport.peopleCount,
+        specialCases: currentReport.specialCases,
+        location: currentReport.location,
+        urgencyScore: currentReport.urgencyScore,
+        originalTranscript: currentReport.originalTranscript,
+        detectedLanguageCode: langCode,
+        detectedLanguageName: currentReport.detectedLanguageName,
+      });
+
+      parts.push({
+        text: [
+          `Existing emergency report JSON: ${currentSummaryJson}`,
+          audioBase64
+            ? `The caller was asked "What is wrong? Please say it." Transcribe ONLY their new spoken correction in "transcript".`
+            : `The caller was asked "What is wrong? Please say it" and replied: "${rawTranscript}". Put this reply in "transcript".`,
+          `Update ONLY the specific detail(s) the caller corrected (such as peopleCount, location, specialCases, needType, or urgencyScore). Keep EVERY OTHER FIELD from the existing report completely unchanged!`,
+          `Keep "location" and "specialCases" strictly in Hindi (Devanagari) and English ONLY as "<Hindi> / <English>".`,
+          `Keep "detectedLanguageCode" as "${langCode}" and write "spokenSummary" and "confirmationSpokenMessage" in that same language.`,
+          `Update "translation_hi" and "translation_en" to reflect the full request with the caller's correction included.`,
+        ].join('\n'),
+      });
+
+      const parsed = await generateEmergencyAnalysis(ai, parts);
+      const correctionTranscript = String(parsed.transcript ?? rawTranscript ?? '').trim();
+
+      const needType: NeedType = VALID_NEED_TYPES.includes(parsed.needType as NeedType)
+        ? (parsed.needType as NeedType)
+        : VALID_NEED_TYPES.includes(currentReport.needType as NeedType)
+          ? (currentReport.needType as NeedType)
+          : 'rescue';
+
+      const urgencyNum = Math.round(Number(parsed.urgencyScore));
+      const rawUrgencyScore = Number.isFinite(urgencyNum)
+        ? Math.min(5, Math.max(1, urgencyNum))
+        : Number(currentReport.urgencyScore) || 3;
+
+      const origTranscript = String(currentReport.originalTranscript || '');
+      const fullConversationText = [origTranscript, correctionTranscript].filter(Boolean).join(' | ');
+      const { peopleCount, urgencyScore } = normalizePeopleCountAndUrgency(
+        String(parsed.peopleCount || currentReport.peopleCount || ''),
+        correctionTranscript || fullConversationText,
+        needType,
+        rawUrgencyScore,
+      );
+
+      const location = String(
+        parsed.location || currentReport.location || 'स्थान नहीं बताया / Not mentioned',
+      ).trim();
+      const isLocationClear = !isLocationPlaceholder(location);
+
+      const result: EmergencyAnalysis & { correctionTranscript: string } = {
+        correctionTranscript,
+        transcript: fullConversationText,
+        translation_hi: String(parsed.translation_hi || currentReport.translation_hi || '').trim(),
+        translation_en: String(parsed.translation_en || currentReport.translation_en || '').trim(),
+        detectedLanguageCode: langCode,
+        detectedLanguageName: String(
+          currentReport.detectedLanguageName || parsed.detectedLanguageName || 'हिंदी · Hindi',
+        ).trim(),
+        needType,
+        peopleCount,
+        specialCases: String(
+          parsed.specialCases ||
+            currentReport.specialCases ||
+            'कोई विशेष मामला नहीं / None mentioned',
+        ).trim(),
+        location,
+        isLocationClear,
+        urgencyScore,
+        spokenSummary: String(
+          parsed.spokenSummary || currentReport.spokenSummary || '',
+        ).trim(),
+        englishSummary: String(
+          parsed.englishSummary || currentReport.englishSummary || '',
+        ).trim(),
+        locationFollowUpQuestion: String(
+          parsed.locationFollowUpQuestion ||
+            currentReport.locationFollowUpQuestion ||
+            DEFAULT_HINDI_FOLLOWUP,
+        ).trim(),
+        callerLocationExample: String(
+          parsed.callerLocationExample || currentReport.callerLocationExample || '',
+        ).trim(),
+        confirmationSpokenMessage: String(
+          parsed.confirmationSpokenMessage ||
+            currentReport.confirmationSpokenMessage ||
+            DEFAULT_HINDI_CONFIRM,
+        ).trim(),
+      };
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.json(result);
+    } catch (error) {
+      console.error('Error applying voice correction:', error);
+      const formatted = formatUpstreamApiError(error);
+      res.status(formatted.status).json({ error: formatted.error });
+    }
+  });
+
   // Ensure /api/* routes always return JSON, never HTML SPA fallback
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: FRIENDLY_ERROR });
