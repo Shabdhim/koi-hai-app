@@ -1,6 +1,7 @@
 import { DashboardRequest, DelhiCoords, MANY_PEOPLE_LABEL } from '../types/emergency';
 
 const DELHI_LANDMARK_COORDS: Array<{ keywords: string[]; lat: number; lng: number }> = [
+  // Delhi NCR landmarks
   { keywords: ['laxmi nagar', 'लक्ष्मी नगर', 'shakarpur', 'शकरपुर'], lat: 28.6304, lng: 77.2772 },
   { keywords: ['yamuna', 'यमुना', 'ito', 'आईटीओ'], lat: 28.6289, lng: 77.2414 },
   { keywords: ['saket', 'साकेत', 'malviya nagar', 'मालवीय नगर'], lat: 28.5245, lng: 77.2066 },
@@ -22,25 +23,63 @@ const DELHI_LANDMARK_COORDS: Array<{ keywords: string[]; lat: number; lng: numbe
   { keywords: ['narela', 'नरेला', 'bawana', 'बवाना'], lat: 28.813, lng: 77.093 },
   { keywords: ['r.k. puram', 'rk puram', 'आर.के. पुरम', 'आर के पुरम', 'munirka', 'मुनीरका'], lat: 28.5633, lng: 77.1767 },
   { keywords: ['cr park', 'chittaranjan park', 'चितरंजन पार्क', 'greater kailash', 'ग्रेटर कैलाश'], lat: 28.5396, lng: 77.2495 },
+
+  // Bengaluru areas (English, Kannada, and Hindi spellings)
+  { keywords: ['electronic city', 'electronics city', 'e-city', 'ecity', 'ಎಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿ', 'ಇಲೆಕ್ಟ್ರಾನಿಕ್ ಸಿಟಿ', 'इलेक्ट्रॉनिक सिटी'], lat: 12.8456, lng: 77.6603 },
+  { keywords: ['koramangala', 'kormangala', 'ಕೋರಮಂಗಲ', 'कोरमंगला', 'कोरामंगला'], lat: 12.9352, lng: 77.6245 },
+  { keywords: ['hsr layout', 'hsr', 'ಎಚ್‌ಎಸ್‌ಆರ್ ಲೇಔಟ್', 'ಎಚ್.ಎಸ್.ಆರ್', 'एचएसआर लेआउट', 'एच एस आर'], lat: 12.9116, lng: 77.6389 },
+  { keywords: ['btm layout', 'btm', 'ಬಿಟಿಎಂ ಲೇಔಟ್', 'ಬಿ.ಟಿ.ಎಂ', 'बीटीएम लेआउट', 'बी टी एम'], lat: 12.9166, lng: 77.6101 },
+  { keywords: ['whitefield', 'white field', 'ವೈಟ್‌ಫೀಲ್ಡ್', 'ವೈಟ್ ಫೀಲ್ಡ್', 'व्हाइटफील्ड', 'वाइटफील्ड'], lat: 12.9698, lng: 77.75 },
+  { keywords: ['marathahalli', 'marathalli', 'ಮಾರತಹಳ್ಳಿ', 'ಮಾರತ್ತಹಳ್ಳಿ', 'मराठाहल्ली', 'मारतहल्ली'], lat: 12.9591, lng: 77.6974 },
+  { keywords: ['indiranagar', 'indira nagar', 'ಇಂದಿರಾನಗರ', 'ಇಂದಿರಾ ನಗರ', 'इंदिरानगर', 'इंदिरा नगर'], lat: 12.9784, lng: 77.6408 },
+  { keywords: ['mg road', 'm.g. road', 'mahatma gandhi road', 'ಎಂಜಿ ರೋಡ್', 'ಎಂ.ಜಿ. ರಸ್ತೆ', 'ಎಂಜಿ ರಸ್ತೆ', 'एमजी रोड', 'एम जी रोड', 'महात्मा गांधी रोड'], lat: 12.9756, lng: 77.6066 },
+  { keywords: ['majestic', 'kempegowda bus', 'ksr bengaluru', 'ಮೆಜೆಸ್ಟಿಕ್', 'ಕೆಂಪೇಗೌಡ ಬಸ್', 'मैजेस्टिक'], lat: 12.9767, lng: 77.5713 },
+  { keywords: ['jayanagar', 'jaya nagar', 'ಜಯನಗರ', 'ಜಯ ನಗರ', 'जयनगर', 'जया नगर'], lat: 12.9308, lng: 77.5838 },
+  { keywords: ['jp nagar', 'j.p. nagar', 'jayaprakash nagar', 'ಜೆಪಿ ನಗರ', 'ಜೆ.ಪಿ. ನಗರ', 'जेपी नगर', 'जे पी नगर'], lat: 12.9063, lng: 77.5857 },
+  { keywords: ['bannerghatta road', 'bannerghatta', 'bg road', 'ಬನ್ನೇರುಘಟ್ಟ ರಸ್ತೆ', 'ಬನ್ನೇರುಘಟ್ಟ', 'बन्नेरघट्टा रोड', 'बन्नेरघट्टा'], lat: 12.8897, lng: 77.597 },
+  { keywords: ['silk board', 'silkboard', 'ಸಿಲ್ಕ್ ಬೋರ್ಡ್', 'सिल्क बोर्ड'], lat: 12.9177, lng: 77.6238 },
+  { keywords: ['hebbal', 'ಹೆಬ್ಬಾಳ', 'ಹೆಬ್ಬಾಳ್', 'हेब्बल', 'हेब्बाल'], lat: 13.0358, lng: 77.597 },
+  { keywords: ['yelahanka', 'ಯಲಹಂಕ', 'येलहंका', 'यलहंका'], lat: 13.1007, lng: 77.5963 },
+  { keywords: ['malleshwaram', 'malleswaram', 'ಮಲ್ಲೇಶ್ವರಂ', 'ಮಲ್ಲೇಶ್ವರ', 'मल्लेश्वरम', 'मल्लेश्वर'], lat: 13.0031, lng: 77.5643 },
+  { keywords: ['rajajinagar', 'rajaji nagar', 'ರಾಜಾಜಿನಗರ', 'ರಾಜಾಜಿ ನಗರ', 'राजाजीनगर', 'राजाजी नगर'], lat: 12.9915, lng: 77.5529 },
+  { keywords: ['yeshwanthpur', 'yeshwantpur', 'ಯಶವಂತಪುರ', 'यशवंतपुर'], lat: 13.0227, lng: 77.5549 },
+  { keywords: ['kr puram', 'k.r. puram', 'krishnarajapuram', 'ಕೆಆರ್ ಪುರಂ', 'ಕೆ.ಆರ್. ಪುರಂ', 'ಕೃಷ್ಣರಾಜಪುರ', 'केआर पुरम', 'के आर पुरम', 'कृष्णराजपुरम'], lat: 13.0068, lng: 77.6952 },
+  { keywords: ['bellandur', 'ಬೆಳ್ಳಂದೂರು', 'ಬೆಲ್ಲಂದೂರು', 'बेलंदूर', 'बेल्लंदूर'], lat: 12.9259, lng: 77.6762 },
+  { keywords: ['sarjapur road', 'sarjapur', 'sarjapura', 'ಸರ್ಜಾಪುರ ರಸ್ತೆ', 'ಸರ್ಜಾಪುರ', 'सरजापुर रोड', 'सरजापुर'], lat: 12.9102, lng: 77.6845 },
+  { keywords: ['banashankari', 'bsk', 'ಬನಶಂಕರಿ', 'बनशंकरी'], lat: 12.9255, lng: 77.5468 },
+  { keywords: ['basavanagudi', 'ಬಸವನಗುಡಿ', 'बसवनागुडी', 'बसवनगुडी'], lat: 12.9406, lng: 77.5738 },
+  { keywords: ['shivajinagar', 'shivaji nagar', 'ಶಿವಾಜಿನಗರ', 'ಶಿವಾಜಿ ನಗರ', 'शिवाजीनगर', 'शिवाजी नगर'], lat: 12.9857, lng: 77.6057 },
+  { keywords: ['hosur road', 'hosur', 'ಹೊಸೂರು ರಸ್ತೆ', 'ಹೊಸೂರು', 'होसुर रोड', 'होसूर रोड'], lat: 12.9052, lng: 77.6248 },
 ];
 
-export function resolveDelhiCoords(locationText: string): DelhiCoords {
-  // Check if explicit GPS coordinates were attached (e.g. "GPS: 28.61390, 77.20900")
-  const gpsMatch = locationText.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
+function matchesLandmarkKeyword(normalizedLocation: string, keyword: string): boolean {
+  // Use word boundaries for short ASCII acronyms (e.g. "hsr", "btm", "ito", "bsk") to avoid substring collisions
+  if (/^[a-z]{2,4}$/.test(keyword)) {
+    return new RegExp(`\\b${keyword}\\b`, 'i').test(normalizedLocation);
+  }
+  return normalizedLocation.includes(keyword);
+}
+
+export function resolveDelhiCoords(locationText: string): DelhiCoords | null {
+  const trimmed = (locationText || '').trim();
+  if (!trimmed) return null;
+
+  // Check if explicit GPS coordinates were attached anywhere in India (lat 6..37, lng 68..98)
+  const gpsMatch = trimmed.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
   if (gpsMatch) {
     const lat = Number(gpsMatch[1]);
     const lng = Number(gpsMatch[2]);
-    if (lat >= 28.38 && lat <= 28.9 && lng >= 76.82 && lng <= 77.42) {
+    if (lat >= 6 && lat <= 37 && lng >= 68 && lng <= 98) {
       return { lat, lng, approximate: false };
     }
   }
 
-  const normalized = locationText.toLowerCase();
+  const normalized = trimmed.toLowerCase();
   for (const area of DELHI_LANDMARK_COORDS) {
-    if (area.keywords.some((kw) => normalized.includes(kw))) {
+    if (area.keywords.some((kw) => matchesLandmarkKeyword(normalized, kw))) {
       // Slight deterministic offset based on string length so overlapping reports stay clickable
-      const jitterLat = ((locationText.length % 5) - 2) * 0.004;
-      const jitterLng = (((locationText.length * 3) % 5) - 2) * 0.004;
+      const jitterLat = ((trimmed.length % 5) - 2) * 0.004;
+      const jitterLng = (((trimmed.length * 3) % 5) - 2) * 0.004;
       return {
         lat: Number((area.lat + jitterLat).toFixed(4)),
         lng: Number((area.lng + jitterLng).toFixed(4)),
@@ -49,15 +88,8 @@ export function resolveDelhiCoords(locationText: string): DelhiCoords {
     }
   }
 
-  // Fallback near Central Delhi when location is unconfirmed or outside known list
-  const hash = Array.from(locationText).reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
-  const offsetLat = ((hash % 9) - 4) * 0.011;
-  const offsetLng = (((hash >> 2) % 9) - 4) * 0.012;
-  return {
-    lat: Number((28.625 + offsetLat).toFixed(4)),
-    lng: Number((77.21 + offsetLng).toFixed(4)),
-    approximate: true,
-  };
+  // Location not recognised: do NOT place a random pin
+  return null;
 }
 
 export function createDelhiDemoRequests(): DashboardRequest[] {

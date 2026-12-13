@@ -21,6 +21,9 @@ export interface CallerUiStrings {
   skipToCard: string;
   retryBtn: string;
   voiceNotAvailable: string;
+  landmarkClarificationPrompt: string;
+  couldNotHearRetryPrompt: string;
+  tapButtonsOrTypePrompt: string;
   // Emergency review card
   typeOfNeed: string;
   spokenSummaryLabel: string;
@@ -53,6 +56,7 @@ export interface CallerUiStrings {
   copiedBtn: string;
   speakNewBtn: string;
   viewDashboardBtn: string;
+  nearestHelpPrefix: string;
 }
 
 const ENGLISH_STRINGS: CallerUiStrings = {
@@ -77,6 +81,9 @@ const ENGLISH_STRINGS: CallerUiStrings = {
   skipToCard: 'Skip to card',
   retryBtn: 'Retry',
   voiceNotAvailable: '🔇 Voice not available, please read the question',
+  landmarkClarificationPrompt: 'Please name a well-known nearby place, road, or area.',
+  couldNotHearRetryPrompt: 'Please speak again, we could not hear you clearly.',
+  tapButtonsOrTypePrompt: 'Please tap a button below or type your message.',
   typeOfNeed: 'Type of Need',
   spokenSummaryLabel: 'Spoken Summary',
   urgencyScoreLabel: 'Urgency Score',
@@ -106,6 +113,7 @@ const ENGLISH_STRINGS: CallerUiStrings = {
   copiedBtn: 'Copied',
   speakNewBtn: 'Speak New',
   viewDashboardBtn: 'View on Responder Dashboard',
+  nearestHelpPrefix: 'Nearest help',
 };
 
 const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
@@ -132,6 +140,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'स्थान पता नहीं, कार्ड देखें',
     retryBtn: 'दोबारा कोशिश करें',
     voiceNotAvailable: 'आवाज़ उपलब्ध नहीं है, कृपया प्रश्न पढ़ें',
+    landmarkClarificationPrompt: 'कृपया पास की कोई जानी-मानी जगह, सड़क या इलाका बताइए।',
+    couldNotHearRetryPrompt: 'कृपया दोबारा बोलिए, हम ठीक से सुन नहीं पाए।',
+    tapButtonsOrTypePrompt: 'नीचे बटन दबाइए या लिखकर बताइए।',
     typeOfNeed: 'मदद का प्रकार',
     spokenSummaryLabel: 'सारांश',
     urgencyScoreLabel: 'गंभीरता स्तर',
@@ -161,6 +172,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'कॉपी हो गया',
     speakNewBtn: 'नया संदेश',
     viewDashboardBtn: 'राहत डैशबोर्ड में देखें',
+    nearestHelpPrefix: 'सबसे नज़दीकी मदद',
   },
   ta: {
     locationLabel: 'இடம்',
@@ -184,6 +196,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'இடம் தெரியவில்லை, அட்டையைப் பார்',
     retryBtn: 'மீண்டும் முயற்சிக்கவும்',
     voiceNotAvailable: 'குரல் கிடைக்கவில்லை, தயவுசெய்து கேள்வியைப் படிக்கவும்',
+    landmarkClarificationPrompt: 'தயவுசெய்து அருகிலுள்ள பிரபலமான இடம், சாலை அல்லது பகுதியின் பெயரைச் சொல்லுங்கள்.',
+    couldNotHearRetryPrompt: 'தயவுசெய்து மீண்டும் பேசுங்கள், எங்களால் சரியாகக் கேட்க முடியவில்லை.',
+    tapButtonsOrTypePrompt: 'கீழே உள்ள பொத்தானை அழுத்தவும் அல்லது தட்டச்சு செய்து சொல்லவும்.',
     typeOfNeed: 'தேவையான உதவி',
     spokenSummaryLabel: 'சுருக்கம்',
     urgencyScoreLabel: 'அவசர நிலை',
@@ -213,6 +228,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'நகலெடுக்கப்பட்டது',
     speakNewBtn: 'புதிய செய்தி',
     viewDashboardBtn: 'நிவாரண பலகையில் பார்',
+    nearestHelpPrefix: 'அருகிலுள்ள உதவி',
   },
   bn: {
     locationLabel: 'অবস্থান',
@@ -236,6 +252,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'অবস্থান জানা নেই, কার্ড দেখুন',
     retryBtn: 'আবার চেষ্টা করুন',
     voiceNotAvailable: 'অডিও পাওয়া যায়নি, অনুগ্রহ করে প্রশ্নটি পড়ুন',
+    landmarkClarificationPrompt: 'অনুগ্রহ করে কাছাকাছি কোনো পরিচিত জায়গা, রাস্তা বা এলাকার নাম বলুন।',
+    couldNotHearRetryPrompt: 'অনুগ্রহ করে আবার বলুন, আমরা ঠিকমতো শুনতে পাইনি।',
+    tapButtonsOrTypePrompt: 'নিচের বোতাম চাপুন অথবা লিখে জানান।',
     typeOfNeed: 'সাহায্যের ধরন',
     spokenSummaryLabel: 'সারসংক্ষেপ',
     urgencyScoreLabel: 'জরুরি মাত্রা',
@@ -265,6 +284,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'কপি হয়েছে',
     speakNewBtn: 'নতুন বার্তা',
     viewDashboardBtn: 'ড্যাশবোর্ডে দেখুন',
+    nearestHelpPrefix: 'সবচেয়ে কাছের সাহায্য',
   },
   te: {
     locationLabel: 'ప్రదేశం',
@@ -288,6 +308,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'ప్రదేశం తెలియదు, కార్డు చూడండి',
     retryBtn: 'మళ్ళీ ప్రయత్నించండి',
     voiceNotAvailable: 'వాయిస్ అందుబాటులో లేదు, దయచేసి ప్రశ్నను చదవండి',
+    landmarkClarificationPrompt: 'దయచేసి దగ్గరలోని ప్రసిద్ధ ప్రదేశం, రోడ్డు లేదా ప్రాంతం పేరు చెప్పండి.',
+    couldNotHearRetryPrompt: 'దయచేసి మళ్ళీ మాట్లాడండి, మాకు సరిగ్గా వినిపించలేదు.',
+    tapButtonsOrTypePrompt: 'క్రింది బటన్ నొక్కండి లేదా టైప్ చేసి చెప్పండి.',
     typeOfNeed: 'సహాయం రకం',
     spokenSummaryLabel: 'సారాంశం',
     urgencyScoreLabel: 'అత్యవసర స్థాయి',
@@ -317,6 +340,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'కాపీ అయింది',
     speakNewBtn: 'కొత్త సందేశం',
     viewDashboardBtn: 'డ్యాష్‌బోర్డ్‌లో చూడండి',
+    nearestHelpPrefix: 'అతి సమీప సహాయం',
   },
   mr: {
     locationLabel: 'ठिकाण',
@@ -340,6 +364,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'ठिकाण माहित नाही, कार्ड पहा',
     retryBtn: 'पुन्हा प्रयत्न करा',
     voiceNotAvailable: 'आवाज उपलब्ध नाही, कृपया प्रश्न वाचा',
+    landmarkClarificationPrompt: 'कृपया जवळची एखादी प्रसिद्ध जागा, रस्ता किंवा परिसर सांगा.',
+    couldNotHearRetryPrompt: 'कृपया पुन्हा बोला, आम्हाला नीट ऐकू आले नाही.',
+    tapButtonsOrTypePrompt: 'खालील बटण दाबा किंवा लिहून सांगा.',
     typeOfNeed: 'मदतीचा प्रकार',
     spokenSummaryLabel: 'सारांश',
     urgencyScoreLabel: 'तातडीची पातळी',
@@ -369,6 +396,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'कॉपी झाले',
     speakNewBtn: 'नवीन संदेश',
     viewDashboardBtn: 'डॅशबोर्डवर पहा',
+    nearestHelpPrefix: 'सर्वात जवळची मदत',
   },
   gu: {
     locationLabel: 'સ્થળ',
@@ -392,6 +420,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'સ્થળ ખબર નથી, કાર્ડ જુઓ',
     retryBtn: 'ફરી પ્રયાસ કરો',
     voiceNotAvailable: 'અવાજ ઉપલબ્ધ નથી, કૃપા કરીને પ્રશ્ન વાંચો',
+    landmarkClarificationPrompt: 'કૃપા કરીને નજીકની કોઈ જાણીતી જગ્યા, રસ્તો અથવા વિસ્તારનું નામ જણાવો.',
+    couldNotHearRetryPrompt: 'કૃપા કરીને ફરી બોલો, અમને બરાબર સંભળાયું નહીં.',
+    tapButtonsOrTypePrompt: 'નીચેનું બટન દબાવો અથવા લખીને જણાવો.',
     typeOfNeed: 'મદદનો પ્રકાર',
     spokenSummaryLabel: 'સારાંશ',
     urgencyScoreLabel: 'તાત્કાલિક સ્તર',
@@ -421,6 +452,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'કોપી થઈ ગયું',
     speakNewBtn: 'નવો સંદેશ',
     viewDashboardBtn: 'ડેશબોર્ડ પર જુઓ',
+    nearestHelpPrefix: 'સૌથી નજીકની મદદ',
   },
   kn: {
     locationLabel: 'ಸ್ಥಳ',
@@ -444,6 +476,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'ಸ್ಥಳ ತಿಳಿದಿಲ್ಲ, ಕಾರ್ಡ್ ನೋಡಿ',
     retryBtn: 'ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ',
     voiceNotAvailable: 'ಧ್ವನಿ ಲಭ್ಯವಿಲ್ಲ, ದಯವಿಟ್ಟು ಪ್ರಶ್ನೆಯನ್ನು ಓದಿ',
+    landmarkClarificationPrompt: 'ದಯವಿಟ್ಟು ಹತ್ತಿರದ ಪ್ರಸಿದ್ಧ ಸ್ಥಳ, ರಸ್ತೆ ಅಥವಾ ಪ್ರದೇಶದ ಹೆಸರನ್ನು ಹೇಳಿ.',
+    couldNotHearRetryPrompt: 'ದಯವಿಟ್ಟು ಮತ್ತೆ ಮಾತನಾಡಿ, ನಮಗೆ ಸರಿಯಾಗಿ ಕೇಳಿಸಲಿಲ್ಲ.',
+    tapButtonsOrTypePrompt: 'ಕೆಳಗಿನ ಬಟನ್ ಒತ್ತಿ ಅಥವಾ ಬರೆದು ತಿಳಿಸಿ.',
     typeOfNeed: 'ಸಹಾಯದ ಪ್ರಕಾರ',
     spokenSummaryLabel: 'ಸಾರಾಂಶ',
     urgencyScoreLabel: 'ತುರ್ತು ಮಟ್ಟ',
@@ -473,6 +508,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'ಕಾಪಿ ಆಗಿದೆ',
     speakNewBtn: 'ಹೊಸ ಸಂದೇಶ',
     viewDashboardBtn: 'ಡ್ಯಾಶ್‌ಬೋರ್ಡ್‌ನಲ್ಲಿ ನೋಡಿ',
+    nearestHelpPrefix: 'ಹತ್ತಿರದ ಸಹಾಯ',
   },
   ml: {
     locationLabel: 'സ്ഥലം',
@@ -496,6 +532,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'സ്ഥലം അറിയില്ല, കാർഡ് കാണുക',
     retryBtn: 'വീണ്ടും ശ്രമിക്കുക',
     voiceNotAvailable: 'ശബ്ദം ലഭ്യമല്ല, ദയവായി ചോദ്യം വായിക്കുക',
+    landmarkClarificationPrompt: 'ദയവായി അടുത്തുള്ള പ്രശസ്തമായ സ്ഥലം, റോഡ് അല്ലെങ്കിൽ പ്രദേശം പറയുക.',
+    couldNotHearRetryPrompt: 'ദയവായി വീണ്ടും സംസാരിക്കുക, ഞങ്ങൾക്ക് ശരിയായി കേൾക്കാൻ കഴിഞ്ഞില്ല.',
+    tapButtonsOrTypePrompt: 'താഴെയുള്ള ബട്ടൺ അമർത്തുക അല്ലെങ്കിൽ ടൈപ്പ് ചെയ്ത് അറിയിക്കുക.',
     typeOfNeed: 'സഹായത്തിന്റെ തരം',
     spokenSummaryLabel: 'സംഗ്രഹം',
     urgencyScoreLabel: 'അടിയന്തര നില',
@@ -525,6 +564,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'കോപ്പി ചെയ്തു',
     speakNewBtn: 'പുതിയ സന്ദേശം',
     viewDashboardBtn: 'ഡാഷ്‌ബോർഡിൽ കാണുക',
+    nearestHelpPrefix: 'ഏറ്റവും അടുത്ത സഹായം',
   },
   pa: {
     locationLabel: 'ਥਾਂ',
@@ -548,6 +588,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'ਥਾਂ ਪਤਾ ਨਹੀਂ, ਕਾਰਡ ਦੇਖੋ',
     retryBtn: 'ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ',
     voiceNotAvailable: 'ਆਵਾਜ਼ ਉਪਲਬਧ ਨਹੀਂ ਹੈ, ਕਿਰਪਾ ਕਰਕੇ ਸਵਾਲ ਪੜ੍ਹੋ',
+    landmarkClarificationPrompt: 'ਕਿਰਪਾ ਕਰਕੇ ਨੇੜਲੀ ਕੋਈ ਜਾਣੀ-ਪਛਾਣੀ ਥਾਂ, ਸੜਕ ਜਾਂ ਇਲਾਕਾ ਦੱਸੋ।',
+    couldNotHearRetryPrompt: 'ਕਿਰਪਾ ਕਰਕੇ ਦੁਬਾਰਾ ਬੋਲੋ, ਸਾਨੂੰ ਠੀਕ ਤਰ੍ਹਾਂ ਸੁਣਾਈ ਨਹੀਂ ਦਿੱਤਾ।',
+    tapButtonsOrTypePrompt: 'ਹੇਠਾਂ ਬਟਨ ਦਬਾਓ ਜਾਂ ਲਿਖ ਕੇ ਦੱਸੋ।',
     typeOfNeed: 'ਮਦਦ ਦੀ ਕਿਸਮ',
     spokenSummaryLabel: 'ਸਾਰ',
     urgencyScoreLabel: 'ਐਮਰਜੈਂਸੀ ਪੱਧਰ',
@@ -577,6 +620,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'ਕਾਪੀ ਹੋ ਗਿਆ',
     speakNewBtn: 'ਨਵਾਂ ਸੁਨੇਹਾ',
     viewDashboardBtn: 'ਡੈਸ਼ਬੋਰਡ ’ਤੇ ਦੇਖੋ',
+    nearestHelpPrefix: 'ਸਭ ਤੋਂ ਨੇੜਲੀ ਮਦਦ',
   },
   ur: {
     locationLabel: 'مقام',
@@ -600,6 +644,9 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     skipToCard: 'مقام معلوم نہیں، کارڈ دیکھیں',
     retryBtn: 'دوبارہ کوشش کریں',
     voiceNotAvailable: 'آواز دستیاب نہیں ہے، براہ کرم سوال پڑھیں',
+    landmarkClarificationPrompt: 'براہ کرم پاس کی کوئی جانی پہچانی جگہ، سڑک یا علاقہ بتائیے۔',
+    couldNotHearRetryPrompt: 'براہ کرم دوبارہ بولیں، ہم ٹھیک سے سن نہیں پائے۔',
+    tapButtonsOrTypePrompt: 'نیچے بٹن دبائیں یا لکھ کر بتائیں۔',
     typeOfNeed: 'مدد کی قسم',
     spokenSummaryLabel: 'خلاصہ',
     urgencyScoreLabel: 'ہنگامی سطح',
@@ -629,6 +676,7 @@ const LOCALIZED_BY_BASE_LANG: Record<string, CallerUiStrings> = {
     copiedBtn: 'کاپی ہو گیا',
     speakNewBtn: 'نیا پیغام',
     viewDashboardBtn: 'ڈیش بورڈ پر دیکھیں',
+    nearestHelpPrefix: 'سب سے قریبی مدد',
   },
 };
 
@@ -648,4 +696,33 @@ export function formatBilingual(localText: string, englishText: string, isEnglis
     return englishText;
   }
   return `${localText} / ${englishText}`;
+}
+
+export interface CallerLanguageOption {
+  code: string;
+  chipLabel: string;
+  fullName: string;
+}
+
+export const CALLER_LANGUAGE_OPTIONS: ReadonlyArray<CallerLanguageOption> = [
+  { code: 'hi-IN', chipLabel: 'हिंदी Hindi', fullName: 'हिंदी · Hindi' },
+  { code: 'kn-IN', chipLabel: 'ಕನ್ನಡ Kannada', fullName: 'ಕನ್ನಡ · Kannada' },
+  { code: 'te-IN', chipLabel: 'తెలుగు Telugu', fullName: 'తెలుగు · Telugu' },
+  { code: 'ta-IN', chipLabel: 'தமிழ் Tamil', fullName: 'தமிழ் · Tamil' },
+  { code: 'ml-IN', chipLabel: 'മലയാളം Malayalam', fullName: 'മലയാളം · Malayalam' },
+  { code: 'bn-IN', chipLabel: 'বাংলা Bengali', fullName: 'বাংলা · Bengali' },
+  { code: 'mr-IN', chipLabel: 'मराठी Marathi', fullName: 'मराठी · Marathi' },
+  { code: 'gu-IN', chipLabel: 'ગુજરાતી Gujarati', fullName: 'ગુજરાતી · Gujarati' },
+  { code: 'pa-IN', chipLabel: 'ਪੰਜਾਬੀ Punjabi', fullName: 'ਪੰਜਾਬੀ · Punjabi' },
+  { code: 'ur-IN', chipLabel: 'اردو Urdu', fullName: 'اردو · Urdu' },
+  { code: 'en-IN', chipLabel: 'English', fullName: 'English' },
+];
+
+export function getLanguageChipLabel(languageCode: string, fallbackName?: string): string {
+  const base = (languageCode || 'hi-IN').trim().toLowerCase().split('-')[0];
+  const matched = CALLER_LANGUAGE_OPTIONS.find(
+    (opt) => opt.code.toLowerCase().split('-')[0] === base,
+  );
+  if (matched) return matched.chipLabel;
+  return (fallbackName || languageCode || 'हिंदी Hindi').replace(/\s*·\s*/g, ' ').trim();
 }

@@ -4,12 +4,25 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { createDelhiDemoRequests, resolveDelhiCoords } from './src/data/delhiDemoData';
+import type {
+  DashboardRequest,
+  DelhiCoords,
+  OfflineModeSource,
+  RequestStatus,
+} from './src/types/emergency';
+import { analyzeWithOfflineKeywords } from './src/utils/offlineFallback';
+import { numberToSpokenWords, toNaturalSpeechText } from './src/utils/speechFormatter';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const VALID_NEED_TYPES = ['rescue', 'medical', 'food', 'water', 'shelter', 'police'] as const;
+const VALID_REQUEST_STATUSES: readonly RequestStatus[] = ['new', 'dispatched', 'resolved'];
+const MAX_STORED_REPORTS = 500;
+const REPORTS_DATA_DIR = path.resolve(__dirname, 'data');
+const REPORTS_FILE_PATH = path.join(REPORTS_DATA_DIR, 'reports.json');
 
 type NeedType = (typeof VALID_NEED_TYPES)[number];
 
@@ -26,10 +39,13 @@ interface EmergencyAnalysis {
   isLocationClear: boolean;
   urgencyScore: number;
   spokenSummary: string;
+  speechSummary?: string;
   englishSummary: string;
   locationFollowUpQuestion: string;
+  speechFollowUpQuestion?: string;
   callerLocationExample: string;
   confirmationSpokenMessage: string;
+  speechConfirmationMessage?: string;
 }
 
 interface TranslationResult {
@@ -65,20 +81,27 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+let cachedTtsAiClient: GoogleGenAI | null = null;
+let cachedTtsAiKey = '';
+
 function getTtsAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedTtsAiClient || cachedTtsAiKey !== apiKey) {
+    cachedTtsAiKey = apiKey;
+    cachedTtsAiClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedTtsAiClient;
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -102,15 +125,71 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 function getErrorStatus(error: unknown): number {
-  if (typeof error === 'object' && error !== null && 'status' in error) {
-    return Number((error as { status?: number }).status) || 0;
+  if (typeof error === 'object' && error !== null) {
+    if ('status' in error) {
+      const s = Number((error as { status?: number }).status);
+      if (Number.isFinite(s) && s > 0) return s;
+    }
+    if ('code' in error) {
+      const c = Number((error as { code?: number }).code);
+      if (Number.isFinite(c) && c > 0) return c;
+    }
   }
   const msg = error instanceof Error ? error.message : String(error);
-  if (msg.includes('"code":503') || msg.includes('UNAVAILABLE')) return 503;
-  if (msg.includes('"code":429') || msg.includes('RESOURCE_EXHAUSTED')) return 429;
+  if (msg.includes('timed out')) return 504;
+  if (msg.includes('"code":503') || msg.includes(' 503') || msg.includes('UNAVAILABLE')) return 503;
+  if (msg.includes('"code":429') || msg.includes(' 429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    return 429;
+  }
   if (msg.includes('"code":403') || msg.includes('PERMISSION_DENIED')) return 403;
   return 0;
 }
+
+const PRIMARY_GEMINI_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_TIMEOUT_MS = 15000;
+const GEMINI_RETRY_DELAY_MS = 2000;
+
+function shouldRetryOrFallback(error: unknown): boolean {
+  const status = getErrorStatus(error);
+  // Retry/fallback on 429, 503, >15s timeout (504), transient 5xx, or network errors (0)
+  return (
+    status === 429 ||
+    status === 503 ||
+    status === 504 ||
+    status === 502 ||
+    status === 500 ||
+    status === 0
+  );
+}
+
+interface GeminiAttemptSpec {
+  model: string;
+  useLowThinking: boolean;
+  timeoutMs: number;
+  retryDelayAfterMs: number;
+}
+
+const GEMINI_RELIABLE_ATTEMPTS: readonly GeminiAttemptSpec[] = [
+  {
+    model: PRIMARY_GEMINI_MODEL,
+    useLowThinking: true,
+    timeoutMs: GEMINI_TIMEOUT_MS,
+    retryDelayAfterMs: GEMINI_RETRY_DELAY_MS,
+  },
+  {
+    model: PRIMARY_GEMINI_MODEL,
+    useLowThinking: true,
+    timeoutMs: GEMINI_TIMEOUT_MS,
+    retryDelayAfterMs: 0,
+  },
+  {
+    model: FALLBACK_GEMINI_MODEL,
+    useLowThinking: false,
+    timeoutMs: GEMINI_TIMEOUT_MS,
+    retryDelayAfterMs: 0,
+  },
+];
 
 function normalizeAudioMimeType(rawMime: string): string {
   const base = rawMime.split(';')[0].trim().toLowerCase();
@@ -190,7 +269,12 @@ const EMERGENCY_RESPONSE_SCHEMA = {
     spokenSummary: {
       type: Type.STRING,
       description:
-        'Short, calm, natural 1-2 sentence confirmation summary written strictly in the SAME language the user spoke, suitable for speech synthesis read-back, ending with "Is this information correct?" in that language.',
+        'Short, calm, natural 1-2 sentence confirmation summary written strictly in the SAME language the user spoke, ending with "Is this information correct?" in that language.',
+    },
+    speechSummary: {
+      type: Type.STRING,
+      description:
+        'SEPARATE speech-only version of the summary for voice read-back, written strictly in the caller language ONLY like a warm, calm human helpline operator. Short sentences, NO slashes, NO English translation (unless caller spoke English), NO labels like "Type of help:" or "स्थान:", NO brackets, NO emojis, NO reference codes, NO urgency scores, and ALL numbers written naturally as words (e.g. "दो लोग", "छह लोग", not "2" or "6"). Hindi example: "ठीक है, मैंने समझ लिया। लक्ष्मी नगर में छह लोग फँसे हैं, जिनमें दो छोटे बच्चे हैं। मदद भेजी जा रही है। क्या यह सही है?"',
     },
     englishSummary: {
       type: Type.STRING,
@@ -201,6 +285,11 @@ const EMERGENCY_RESPONSE_SCHEMA = {
       description:
         'The question "Which village, neighborhood, or main road are you near?" written naturally in the SAME language the user spoke. If Hindi (hi-IN), MUST be exactly: "आप किस गांव, मोहल्ले या मुख्य सड़क के पास हैं?"',
     },
+    speechFollowUpQuestion: {
+      type: Type.STRING,
+      description:
+        'Warm, conversational speech-only version of the location follow-up question strictly in the caller language ONLY, with short natural sentences and no slashes, brackets, emojis, or labels.',
+    },
     callerLocationExample: {
       type: Type.STRING,
       description:
@@ -210,6 +299,11 @@ const EMERGENCY_RESPONSE_SCHEMA = {
       type: Type.STRING,
       description:
         'A short 1-sentence reassuring message in the SAME language the user spoke saying the details are confirmed, stay calm, and call 112 if needed.',
+    },
+    speechConfirmationMessage: {
+      type: Type.STRING,
+      description:
+        'Warm, reassuring speech-only confirmation strictly in the caller language ONLY like a calm human helpline operator, short sentences, no slashes, brackets, emojis, labels, or digits (write helpline numbers naturally as words in that language).',
     },
   },
   required: [
@@ -225,10 +319,13 @@ const EMERGENCY_RESPONSE_SCHEMA = {
     'isLocationClear',
     'urgencyScore',
     'spokenSummary',
+    'speechSummary',
     'englishSummary',
     'locationFollowUpQuestion',
+    'speechFollowUpQuestion',
     'callerLocationExample',
     'confirmationSpokenMessage',
+    'speechConfirmationMessage',
   ],
 };
 
@@ -302,7 +399,11 @@ Users may speak or type in ANY Indian language or English (Hindi, Tamil, Telugu,
 
 Perform ALL of the following in ONE step and return strictly JSON:
 1. Transcribe: If an audio clip is provided, accurately transcribe ONLY the actual human words spoken in the audio clip into "transcript" using the native script of the spoken language. CRITICAL: If the audio contains only silence, breath, static, or background noise with no clear spoken words, NEVER invent, guess, or hallucinate an emergency message — you MUST return "" (an empty string) for "transcript". If only text is provided, copy the newly provided text into "transcript".
-2. Detect language: Set "detectedLanguageCode" to the exact BCP-47 locale (e.g., "hi-IN", "en-IN", "ta-IN", "te-IN", "bn-IN", "mr-IN", "gu-IN", "kn-IN", "ml-IN", "pa-IN", "ur-IN") and "detectedLanguageName" (e.g., "हिंदी · Hindi", "தமிழ் · Tamil", "English"). If a previous emergency context is provided and the new answer is a short place name or mixed language, preserve the user's primary spoken language unless they clearly switched languages.
+2. Detect language: Set "detectedLanguageCode" to the exact BCP-47 locale (e.g., "hi-IN", "en-IN", "ta-IN", "te-IN", "bn-IN", "mr-IN", "gu-IN", "kn-IN", "ml-IN", "pa-IN", "ur-IN") and "detectedLanguageName" (e.g., "हिंदी · Hindi", "ಕನ್ನಡ · Kannada", "తెలుగు · Telugu", "தமிழ் · Tamil", "മലയാളം · Malayalam", "English").
+   - CRITICAL SOUTH INDIAN LANGUAGE DISTINCTION: Carefully distinguish Kannada ("kn-IN") from Telugu ("te-IN"), and Tamil ("ta-IN") from Malayalam ("ml-IN"), using ACTUAL VOCABULARY and grammar — NOT just phonetic sound or accent!
+   - Kannada vs Telugu vocabulary clues: Kannada uses words like "ಸಹಾಯ" (sahaaya), "ನೀರು" (neeru), "ಬೆಂಕಿ" (benki), "ಮನೆ" (mane), "ಜನ/ಜನರು" (jana/janaru), "ಮಕ್ಕಳು" (makkalu), "ಬೇಗ" (bega), "ಬನ್ನಿ" (banni), "ಇದೆ/ಇದ್ದೇವೆ/ಇದ್ದಾರೆ" (ide/iddeve/iddaare), "ಹೌದು" (houdu), "ಇಲ್ಲ" (illa), "ನಮ್ಮ" (namma), "ಇಲ್ಲಿ" (illi), "ಅಪಘಾತ" (apaghaata), "ಗಾಯ" (gaaya), "ಆಸ್ಪತ್ರೆ" (aaspatre), and Bengaluru/Karnataka place names. Telugu uses words like "సహాయం" (sahaayam), "నీళ్ళు" (neellu), "మంటలు/అగ్ని" (mantalu), "ఇల్లు" (illu), "మంది" (mandi), "పిల్లలు" (pillalu), "త్వరగా" (twaraga), "రండి" (randi), "ఉంది/ఉన్నాము/ఉన్నారు" (undi/unnaamu/unnaaru), "అవును" (avunu), "కాదు" (kaadu), "మా" (maa), "ఇక్కడ" (ikkada). Never misclassify Kannada as Telugu.
+   - Tamil vs Malayalam vocabulary clues: Tamil uses "உதவி" (udhavi), "தண்ணீர்" (thanneer), "தீ" (thee), "வீடு" (veedu), "பேர்" (per), "குழந்தை/குழந்தைகள்" (kuzhandhai), "உடனே" (udane), "வாங்க" (vaanga), "இருக்கு/இருக்கிறோம்" (irukku/irukkirom), "ஆம்" (aam), "இல்லை" (illai), "எங்க" (enga). Malayalam uses "സഹായം" (sahaayam), "വെള്ളം" (vellam), "തീ" (thee), "വീട്" (veedu), "പേർ" (per), "കുട്ടികൾ" (kuttikal), "വേഗം" (vegam), "വരൂ" (varoo), "ഉണ്ട്/ആണ്" (undu/aanu), "അതെ" (athe), "അല്ല" (alla), "ഞങ്ങൾ" (njangal), "ഇവിടെ" (ivide). Never confuse Tamil with Malayalam.
+   - If a previous emergency context is provided and the new answer is a short place name or mixed language, preserve the user's primary spoken language unless they clearly switched languages.
 3. Combine context + new message: If previous emergency details are provided (for a location follow-up), combine the previous context with the newly transcribed audio/text so you do NOT lose the original emergency type, people count, or special cases while incorporating the new location details!
 4. Extract structured fields:
    - needType: MUST be exactly one of: "rescue", "medical", "food", "water", "shelter", "police".
@@ -323,10 +424,13 @@ Perform ALL of the following in ONE step and return strictly JSON:
      * IMPORTANT: If peopleCount is "कई / Many (exact number unknown)", treat it as MORE THAN 5 PEOPLE (large group impact) when calculating urgencyScore — elevate urgency accordingly (typically 4–5 for rescue/medical/police or life-safety threats, and at least 3–4 for food/water/shelter shortages affecting a large group).
 5. Generate spoken responses strictly in the SAME language the user spoke ("detectedLanguageCode"):
    - spokenSummary: Short, calm, natural 1-2 sentence confirmation summary in the user's spoken language stating the need, people count (say "कई लोग" / "many people" naturally if exact number is unknown), special cases if any, location if clear, and urgency out of 5, ending with "Is this information correct?" in that language.
+   - speechSummary: A SEPARATE speech-only version for voice playback. Sound like a warm, calm, kind human helpline operator speaking strictly in the caller's language ONLY. Use short conversational sentences. NEVER include slashes ("/"), English translations (unless caller spoke English), field labels like "Type of help:" or "स्थान:", brackets, emojis, reference codes, or numeric urgency scores. ALWAYS write numbers naturally as spoken words in the caller's language (e.g. "दो लोग", "छह लोग", "एक छोटा बच्चा" — NOT "2", "6", "1"). Example for Hindi: "ठीक है, मैंने समझ लिया। लक्ष्मी नगर में छह लोग फँसे हैं, जिनमें दो छोटे बच्चे हैं। मदद भेजी जा रही है। क्या यह सही है?"
    - englishSummary: Short 1-sentence English summary.
    - locationFollowUpQuestion: "Which village, neighborhood, or main road are you near?" in the user's spoken language. IMPORTANT: If the language is Hindi ("hi-IN"), this MUST be exactly: "आप किस गांव, मोहल्ले या मुख्य सड़क के पास हैं?"
+   - speechFollowUpQuestion: Warm, calm speech-only version of the location follow-up question strictly in the caller's language ONLY, short conversational sentences, no slashes, labels, brackets, or emojis.
    - callerLocationExample: Short example location hint in the user's spoken language (e.g. for Tamil: "உதாரணம்: ஆர்.கே. புரம், பேருந்து நிலையம் அருகில், முக்கிய சாலை...", for Hindi: "जैसे: गांधी नगर, बस स्टैंड के पास, मुख्य सड़क...").
-   - confirmationSpokenMessage: Short reassuring sentence in the user's spoken language confirming details are ready and reminding them to stay calm and call 112 if needed.`;
+   - confirmationSpokenMessage: Short reassuring sentence in the user's spoken language confirming details are ready and reminding them to stay calm and call 112 if needed.
+   - speechConfirmationMessage: Warm, calm speech-only confirmation strictly in the caller's language ONLY with short sentences, no slashes, brackets, emojis, or labels, and numbers written naturally as words.`;
 
 const MANY_PEOPLE_PATTERNS: RegExp[] = [
   /\bbahut\s+saa?re\b/i,
@@ -410,9 +514,9 @@ function isLocationPlaceholder(loc: string): boolean {
 }
 
 const QUOTA_EXCEEDED_ERROR =
-  'सेवा की सीमा पूरी हो गई है। कृपया थोड़ी देर बाद कोशिश करें या Settings > Secrets में बिलिंग वाली API कुंजी चुनें। / AI quota limit reached. Please try again shortly or select a billing-enabled API key in Settings > Secrets.';
+  'सेवा अभी व्यस्त है। आपकी आवाज़ सुरक्षित है — कृपया "दोबारा कोशिश करें / Retry" दबाएं। / Server is busy right now. Your recording is saved — please tap Retry.';
 const HIGH_DEMAND_ERROR =
-  'सेवा पर अभी अधिक लोड है। कृपया कुछ सेकंड बाद दोबारा कोशिश करें। / The AI service is temporarily busy due to high demand. Please tap Retry in a few seconds.';
+  'सेवा अभी व्यस्त है। आपकी आवाज़ सुरक्षित है — कृपया "दोबारा कोशिश करें / Retry" दबाएं। / The AI service is temporarily busy. Your recording is saved — please tap Retry.';
 
 function formatUpstreamApiError(error: unknown): { status: number; error: string } {
   const status = getErrorStatus(error);
@@ -429,21 +533,9 @@ async function generateEmergencyAnalysis(
   ai: GoogleGenAI,
   parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>,
 ): Promise<Partial<EmergencyAnalysis>> {
-  const attempts: Array<{
-    model: string;
-    useLowThinking: boolean;
-    timeoutMs: number;
-    backoffMs: number;
-  }> = [
-    { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 11000, backoffMs: 300 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 11000, backoffMs: 700 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 11000, backoffMs: 1500 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 12000, backoffMs: 0 },
-  ];
-
   let lastError: unknown;
-  for (let i = 0; i < attempts.length; i += 1) {
-    const attempt = attempts[i];
+  for (let i = 0; i < GEMINI_RELIABLE_ATTEMPTS.length; i += 1) {
+    const attempt = GEMINI_RELIABLE_ATTEMPTS[i];
     try {
       const response = await withTimeout(
         ai.models.generateContent({
@@ -465,29 +557,29 @@ async function generateEmergencyAnalysis(
       const rawText = (response.text ?? '').trim();
       const parsed = parseValidEmergencyJson(rawText);
       if (!parsed) {
+        const transcriptMatch = rawText.match(/"transcript"\s*:\s*"((?:[^"\\]|\\.)+)"/);
+        const recoveredTranscript = transcriptMatch
+          ? transcriptMatch[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim()
+          : '';
         const parseErr = new Error(`Invalid JSON payload returned by ${attempt.model}`) as Error & {
           status?: number;
+          partialTranscript?: string;
         };
         parseErr.status = 502;
+        if (recoveredTranscript) {
+          parseErr.partialTranscript = recoveredTranscript;
+        }
         throw parseErr;
       }
 
       return parsed;
     } catch (error) {
       lastError = error;
-      const status = getErrorStatus(error);
-      const isRetryable =
-        status === 502 ||
-        status === 503 ||
-        status === 504 ||
-        status === 500 ||
-        status === 429 ||
-        status === 0;
-      if (!isRetryable || i === attempts.length - 1) {
+      if (!shouldRetryOrFallback(error) || i === GEMINI_RELIABLE_ATTEMPTS.length - 1) {
         throw error;
       }
-      if (attempt.backoffMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, attempt.backoffMs));
+      if (attempt.retryDelayAfterMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, attempt.retryDelayAfterMs));
       }
     }
   }
@@ -538,18 +630,6 @@ async function generateRequestTranslation(
   location: string,
   specialCases: string,
 ): Promise<TranslationResult> {
-  const attempts: Array<{
-    model: string;
-    useLowThinking: boolean;
-    timeoutMs: number;
-    backoffMs: number;
-  }> = [
-    { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 11000, backoffMs: 300 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 11000, backoffMs: 700 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 11000, backoffMs: 1500 },
-    { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 12000, backoffMs: 0 },
-  ];
-
   const prompt = [
     `Translate the following emergency request text into BOTH Devanagari Hindi ("translation_hi") and clear English ("translation_en").`,
     `Also ensure "location" and "specialCases" are strictly in Hindi (Devanagari) and English ONLY as "<Hindi> / <English>", never in any other regional language.`,
@@ -559,8 +639,8 @@ async function generateRequestTranslation(
   ].join('\n');
 
   let lastError: unknown;
-  for (let i = 0; i < attempts.length; i += 1) {
-    const attempt = attempts[i];
+  for (let i = 0; i < GEMINI_RELIABLE_ATTEMPTS.length; i += 1) {
+    const attempt = GEMINI_RELIABLE_ATTEMPTS[i];
     try {
       const response = await withTimeout(
         ai.models.generateContent({
@@ -591,44 +671,137 @@ async function generateRequestTranslation(
       return parsed;
     } catch (error) {
       lastError = error;
-      const status = getErrorStatus(error);
-      const isRetryable =
-        status === 502 ||
-        status === 503 ||
-        status === 504 ||
-        status === 500 ||
-        status === 429 ||
-        status === 0;
-      if (!isRetryable || i === attempts.length - 1) {
+      if (!shouldRetryOrFallback(error) || i === GEMINI_RELIABLE_ATTEMPTS.length - 1) {
         throw error;
       }
-      if (attempt.backoffMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, attempt.backoffMs));
+      if (attempt.retryDelayAfterMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, attempt.retryDelayAfterMs));
       }
     }
   }
   throw lastError;
 }
 
-const ttsCache = new Map<string, { audioBase64: string; mimeType: string }>();
-const MAX_TTS_CACHE_ENTRIES = 40;
+const ttsCache = new Map<string, { audioBase64: string; mimeType: string; model?: string }>();
+const MAX_TTS_CACHE_ENTRIES = 80;
+
+const TTS_LANGUAGE_NAMES: Record<string, string> = {
+  hi: 'Hindi (hi-IN)',
+  ta: 'Tamil (ta-IN)',
+  te: 'Telugu (te-IN)',
+  bn: 'Bengali (bn-IN)',
+  mr: 'Marathi (mr-IN)',
+  gu: 'Gujarati (gu-IN)',
+  kn: 'Kannada (kn-IN)',
+  ml: 'Malayalam (ml-IN)',
+  pa: 'Punjabi (pa-IN)',
+  ur: 'Urdu (ur-IN)',
+  or: 'Odia (or-IN)',
+  as: 'Assamese (as-IN)',
+  en: 'Indian English (en-IN)',
+};
+
+const TTS_SPEAKING_STYLE =
+  'Speak like a calm, kind, reassuring human helpline operator, at a natural pace, with natural pauses between sentences.';
+
+function wrapRawPcmBase64AsWav(base64Pcm: string, mimeType: string): {
+  audioBase64: string;
+  mimeType: string;
+} {
+  const lower = (mimeType || '').toLowerCase();
+  if (!lower.includes('pcm') && !lower.includes('l16')) {
+    return { audioBase64: base64Pcm, mimeType: mimeType || 'audio/wav' };
+  }
+  const pcmBuf = Buffer.from(base64Pcm, 'base64');
+  // If already RIFF/WAVE, do not double-wrap
+  if (
+    pcmBuf.length >= 4 &&
+    pcmBuf[0] === 0x52 &&
+    pcmBuf[1] === 0x49 &&
+    pcmBuf[2] === 0x46 &&
+    pcmBuf[3] === 0x46
+  ) {
+    return { audioBase64: base64Pcm, mimeType: 'audio/wav' };
+  }
+  const rateMatch = lower.match(/rate=(\d+)/);
+  const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = pcmBuf.length;
+
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataSize, 40);
+
+  return {
+    audioBase64: Buffer.concat([header, pcmBuf]).toString('base64'),
+    mimeType: 'audio/wav',
+  };
+}
+
+function summarizeTtsFailureReason(error: unknown): string {
+  const status = getErrorStatus(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const compact = rawMessage.replace(/\s+/g, ' ').trim();
+  const shortMsg = compact.length > 260 ? `${compact.slice(0, 260)}...` : compact;
+  return status ? `HTTP ${status} — ${shortMsg}` : shortMsg;
+}
 
 async function generateTtsAudio(
   ai: GoogleGenAI,
   text: string,
   languageCode: string,
-): Promise<{ audioBase64: string; mimeType: string }> {
+): Promise<{ audioBase64: string; mimeType: string; model?: string }> {
   const normalizedLang = (languageCode || 'hi-IN').trim() || 'hi-IN';
-  const cacheKey = `${normalizedLang.toLowerCase()}::${text}`;
+  const baseLang = normalizedLang.toLowerCase().replace('_', '-').split('-')[0];
+  const languageLabel = TTS_LANGUAGE_NAMES[baseLang] || normalizedLang;
+  const naturalText = toNaturalSpeechText(text, normalizedLang) || text.trim();
+  const cacheKey = `${normalizedLang.toLowerCase()}::${naturalText}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     return cached;
   }
 
-  const attempts: Array<{ model: string; withMetadata: boolean; timeoutMs: number }> = [
-    { model: 'gemini-3.8-flash-lite-tts', withMetadata: true, timeoutMs: 18000 },
-    { model: 'gemini-3.8-flash-lite-tts', withMetadata: false, timeoutMs: 18000 },
-    { model: 'gemini-3.8-flash-tts', withMetadata: false, timeoutMs: 18000 },
+  // Primary: gemini-3.8-flash-tts (working on this API key with full WAV output)
+  // Second attempt: gemini-3.8-flash-lite-tts (previous primary model kept as 2nd attempt)
+  // Third attempt: gemini-2.5-flash-preview-tts (additional Gemini TTS fallback before device voice)
+  const attempts: Array<{
+    model: string;
+    withMetadata: boolean;
+    timeoutMs: number;
+    retryDelayAfterMs: number;
+  }> = [
+    {
+      model: 'gemini-3.8-flash-tts',
+      withMetadata: true,
+      timeoutMs: GEMINI_TIMEOUT_MS,
+      retryDelayAfterMs: 300,
+    },
+    {
+      model: 'gemini-3.8-flash-lite-tts',
+      withMetadata: true,
+      timeoutMs: GEMINI_TIMEOUT_MS,
+      retryDelayAfterMs: 300,
+    },
+    {
+      model: 'gemini-2.5-flash-preview-tts',
+      withMetadata: false,
+      timeoutMs: GEMINI_TIMEOUT_MS,
+      retryDelayAfterMs: 0,
+    },
   ];
   let lastError: unknown;
 
@@ -637,12 +810,14 @@ async function generateTtsAudio(
     try {
       const part = attempt.withMetadata
         ? {
-            text,
+            text: naturalText,
             speechMetadata: {
-              style: 'Calm, warm, clearly articulated emergency helpline operator',
+              style: `${TTS_SPEAKING_STYLE} Speak strictly in ${languageLabel}.`,
             },
           }
-        : { text };
+        : {
+            text: `Speak like a calm, kind, reassuring human helpline operator in ${languageLabel}: ${naturalText}`,
+          };
 
       const response = await withTimeout(
         ai.models.generateContent({
@@ -670,10 +845,10 @@ async function generateTtsAudio(
       const audioPart = parts.find(
         (p) => typeof p.inlineData?.data === 'string' && p.inlineData.data.length > 0,
       );
-      const audioBase64 = audioPart?.inlineData?.data;
-      const mimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
+      const rawAudioBase64 = audioPart?.inlineData?.data;
+      const rawMimeType = audioPart?.inlineData?.mimeType || 'audio/wav';
 
-      if (!audioBase64) {
+      if (!rawAudioBase64) {
         const emptyErr = new Error(`${attempt.model} returned no audio data`) as Error & {
           status?: number;
         };
@@ -681,7 +856,12 @@ async function generateTtsAudio(
         throw emptyErr;
       }
 
-      const result = { audioBase64, mimeType };
+      const wrapped = wrapRawPcmBase64AsWav(rawAudioBase64, rawMimeType);
+      const result = {
+        audioBase64: wrapped.audioBase64,
+        mimeType: wrapped.mimeType,
+        model: attempt.model,
+      };
       if (ttsCache.size >= MAX_TTS_CACHE_ENTRIES) {
         const oldestKey = ttsCache.keys().next().value;
         if (oldestKey) {
@@ -692,17 +872,146 @@ async function generateTtsAudio(
       return result;
     } catch (error) {
       lastError = error;
-      console.error(
-        `TTS attempt ${i + 1} (${attempt.model}, meta=${attempt.withMetadata}) failed:`,
-        error instanceof Error ? error.message : String(error),
-      );
-      if (i === attempts.length - 1) {
+      const nextAttempt = attempts[i + 1];
+      const reason = summarizeTtsFailureReason(error);
+      if (nextAttempt) {
+        console.warn(
+          `[TTS Fallback] Attempt ${i + 1} (${attempt.model}) failed (${reason}) -> falling back to ${nextAttempt.model}`,
+        );
+      } else {
+        console.error(
+          `[TTS Fallback] Final Gemini TTS attempt ${i + 1} (${attempt.model}) failed (${reason}) -> client will fall back to browser device voice (speechSynthesis)`,
+        );
+      }
+      if (!nextAttempt) {
         throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (attempt.retryDelayAfterMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, attempt.retryDelayAfterMs));
+      }
     }
   }
 
+  throw lastError;
+}
+
+interface SummaryRetranslationResult {
+  spokenSummary: string;
+  speechSummary: string;
+  confirmationSpokenMessage: string;
+  speechConfirmationMessage: string;
+}
+
+const SUMMARY_RETRANSLATE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    spokenSummary: {
+      type: Type.STRING,
+      description:
+        'Short, calm, clear 1-2 sentence emergency confirmation summary written strictly in the target language, mentioning the need, people count, special cases if any, location if known, and urgency out of 5, ending with "Is this information correct?" in the target language.',
+    },
+    speechSummary: {
+      type: Type.STRING,
+      description:
+        'SEPARATE speech-only version for voice read-back strictly in the target language ONLY like a warm, calm human helpline operator. Short conversational sentences, NO slashes, NO English translation (unless target is English), NO labels, NO brackets, NO emojis, NO reference codes, NO digits (write all numbers naturally as words in the target language). Ends by asking if this is correct.',
+    },
+    confirmationSpokenMessage: {
+      type: Type.STRING,
+      description:
+        'Short reassuring confirmation message strictly in the target language saying details are confirmed, help is being arranged, stay calm and call 112 if needed.',
+    },
+    speechConfirmationMessage: {
+      type: Type.STRING,
+      description:
+        'Warm, calm speech-only confirmation message strictly in the target language ONLY with short sentences, no slashes, brackets, emojis, labels, or digits.',
+    },
+  },
+  required: [
+    'spokenSummary',
+    'speechSummary',
+    'confirmationSpokenMessage',
+    'speechConfirmationMessage',
+  ],
+};
+
+async function generateSummaryRetranslation(
+  ai: GoogleGenAI,
+  report: Record<string, unknown>,
+  targetLanguageCode: string,
+  targetLanguageName: string,
+): Promise<SummaryRetranslationResult> {
+  const baseLang = (targetLanguageCode || 'hi-IN').toLowerCase().split('-')[0];
+  const languageLabel = TTS_LANGUAGE_NAMES[baseLang] || targetLanguageName || targetLanguageCode;
+
+  const prompt = [
+    `Re-translate and rewrite this emergency confirmation summary strictly into ${languageLabel} (${targetLanguageCode}) using its native script and authentic natural vocabulary.`,
+    `Do NOT confuse Kannada with Telugu or Tamil with Malayalam — use strictly authentic ${languageLabel} vocabulary and script.`,
+    `Emergency details:`,
+    `- needType: ${String(report.needType || 'rescue')}`,
+    `- peopleCount: ${String(report.peopleCount || '1')}`,
+    `- specialCases: ${String(report.specialCases || 'None mentioned')}`,
+    `- location: ${String(report.location || 'Location: please confirm')}`,
+    `- urgencyScore: ${String(report.urgencyScore || 3)} / 5`,
+    `- englishSummary: ${String(report.englishSummary || '')}`,
+    `- originalTranscript: ${String(report.originalTranscript || '')}`,
+    `- translation_en: ${String(report.translation_en || '')}`,
+    `- translation_hi: ${String(report.translation_hi || '')}`,
+  ].join('\n');
+
+  let lastError: unknown;
+  for (let i = 0; i < GEMINI_RELIABLE_ATTEMPTS.length; i += 1) {
+    const attempt = GEMINI_RELIABLE_ATTEMPTS[i];
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: attempt.model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are a warm, calm multilingual emergency helpline operator in India. Return strictly valid JSON containing spokenSummary, speechSummary, confirmationSpokenMessage, and speechConfirmationMessage in the exact requested target language ONLY.',
+            ...(attempt.useLowThinking
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            responseMimeType: 'application/json',
+            responseSchema: SUMMARY_RETRANSLATE_SCHEMA,
+          },
+        }),
+        attempt.timeoutMs,
+        attempt.model,
+      );
+
+      const raw = (response.text ?? '').trim();
+      const firstBrace = raw.indexOf('{');
+      const lastBrace = raw.lastIndexOf('}');
+      if (firstBrace === -1 || lastBrace <= firstBrace) {
+        throw new Error(`Invalid retranslation JSON from ${attempt.model}`);
+      }
+      const parsed = JSON.parse(raw.slice(firstBrace, lastBrace + 1)) as Partial<SummaryRetranslationResult>;
+      if (!parsed.spokenSummary?.trim() || !parsed.speechSummary?.trim()) {
+        throw new Error(`Incomplete retranslation JSON from ${attempt.model}`);
+      }
+      return {
+        spokenSummary: parsed.spokenSummary.trim(),
+        speechSummary: toNaturalSpeechText(parsed.speechSummary.trim(), targetLanguageCode),
+        confirmationSpokenMessage:
+          parsed.confirmationSpokenMessage?.trim() || parsed.spokenSummary.trim(),
+        speechConfirmationMessage: toNaturalSpeechText(
+          parsed.speechConfirmationMessage?.trim() ||
+            parsed.confirmationSpokenMessage?.trim() ||
+            parsed.speechSummary.trim(),
+          targetLanguageCode,
+        ),
+      };
+    } catch (error) {
+      lastError = error;
+      if (!shouldRetryOrFallback(error) || i === GEMINI_RELIABLE_ATTEMPTS.length - 1) {
+        throw error;
+      }
+      if (attempt.retryDelayAfterMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, attempt.retryDelayAfterMs));
+      }
+    }
+  }
   throw lastError;
 }
 
@@ -900,15 +1209,22 @@ function buildDemoEmergencyAnalysis(params: {
       spokenSummary: isLocationClear
         ? `சாலை விபத்திற்கு உடனடி மருத்துவ உதவி மற்றும் ஆம்புலன்ஸ் தேவை. இரண்டு பேர் காயமடைந்துள்ளனர். இடம்: ${(resolvedLocation.split('/')[1] || resolvedLocation).trim()}. இந்தத் தகவல் சரியானதா?`
         : 'சாலை விபத்திற்கு உடனடி மருத்துவ உதவி மற்றும் ஆம்புலன்ஸ் தேவை. இரண்டு பேர் காயமடைந்துள்ளனர். இந்தத் தகவல் சரியானதா?',
+      speechSummary: isLocationClear
+        ? `சரி, புரிந்துகொண்டேன். ${(resolvedLocation.split('/')[1] || resolvedLocation).trim()} பகுதியில் விபத்து நடந்துள்ளது. இரண்டு பேர் காயமடைந்துள்ளனர். உடனே ஆம்புலன்ஸ் உதவி அனுப்பப்படுகிறது. இது சரியா?`
+        : 'சரி, புரிந்துகொண்டேன். சாலை விபத்தில் இரண்டு பேர் காயமடைந்துள்ளனர். உடனே ஆம்புலன்ஸ் உதவி அனுப்பப்படுகிறது. இது சரியா?',
       englishSummary: isLocationClear
         ? `Urgent medical ambulance requested for a road accident involving ${peopleCount} injured people at ${(resolvedLocation.split('/')[1] || resolvedLocation).trim()}. Is this correct?`
         : `Urgent medical ambulance requested for a road accident involving ${peopleCount} injured people. Location needs confirmation.`,
       locationFollowUpQuestion:
         'நீங்கள் எந்த கிராமம், பகுதி அல்லது முக்கிய சாலைக்கு அருகில் இருக்கிறீர்கள்?',
+      speechFollowUpQuestion:
+        'கவலைப்படாதீர்கள். நீங்கள் எந்த பகுதி அல்லது முக்கிய சாலைக்கு அருகில் இருக்கிறீர்கள் என்று சொல்லுங்கள்?',
       callerLocationExample:
         'உதாரணம்: ஆர்.கே. புரம், பேருந்து நிலையம் அருகில், முக்கிய சாலை...',
       confirmationSpokenMessage:
         'உங்கள் தகவல் உறுதி செய்யப்பட்டது. தயவுசெய்து அமைதியாக இருங்கள், தேவைப்பட்டால் 112 ஐ அழைக்கவும்.',
+      speechConfirmationMessage:
+        'உங்கள் தகவல் பதிவாகிவிட்டது. அமைதியாக இருங்கள், உதவி அனுப்பப்படுகிறது. தேவைப்பட்டால் ஒன்று ஒன்று இரண்டு எண்ணை அழைக்கவும்.',
     };
   }
 
@@ -975,12 +1291,18 @@ function buildDemoEmergencyAnalysis(params: {
     spokenSummary: isLocationClear
       ? `आपको बाढ़ से बचाव के लिए तुरंत मदद चाहिए, ${peopleCount} लोग और एक छोटा बच्चा है, स्थान ${locHi}। क्या यह जानकारी सही है?`
       : `आपको बाढ़ से बचाव के लिए तुरंत मदद चाहिए, ${peopleCount} लोग और एक छोटा बच्चा है। क्या यह जानकारी सही है?`,
+    speechSummary: isLocationClear
+      ? `ठीक है, मैंने समझ लिया। ${locHi} में ${peopleCount === MANY_PEOPLE_LABEL ? 'कई लोग' : `${numberToSpokenWords(Number(peopleCount) || 4, 'hi-IN')} लोग`} फँसे हैं, जिनमें एक छोटा बच्चा है। मदद भेजी जा रही है। क्या यह सही है?`
+      : `ठीक है, मैंने समझ लिया। ${peopleCount === MANY_PEOPLE_LABEL ? 'कई लोग' : `${numberToSpokenWords(Number(peopleCount) || 4, 'hi-IN')} लोग`} फँसे हैं, जिनमें एक छोटा बच्चा है। मदद भेजी जा रही है। क्या यह सही है?`,
     englishSummary: isLocationClear
       ? `Urgent flood rescue needed for ${peopleCount} people including 1 small child at ${locEn}. Is this correct?`
       : `Urgent flood rescue needed for ${peopleCount} people including 1 small child. Location needs confirmation.`,
     locationFollowUpQuestion: DEFAULT_HINDI_FOLLOWUP,
+    speechFollowUpQuestion: 'घबराएं नहीं। आप किस गांव, मोहल्ले या मुख्य सड़क के पास हैं?',
     callerLocationExample: 'जैसे: लक्ष्मी नगर, बस स्टैंड के पास, मुख्य सड़क...',
     confirmationSpokenMessage: DEFAULT_HINDI_CONFIRM,
+    speechConfirmationMessage:
+      'ठीक है, आपकी जानकारी पक्की हो गई है। आप शांत रहें, मदद भेजी जा रही है। ज़रूरत हो तो एक एक दो पर कॉल करें।',
   };
 }
 
@@ -1022,12 +1344,317 @@ function buildDemoTranslation(
   };
 }
 
+interface PersistedReportsPayload {
+  demoSeeded: boolean;
+  reports: DashboardRequest[];
+}
+
+function clampString(value: unknown, maxLen: number, fallback = ''): string {
+  if (typeof value !== 'string') return fallback;
+  return value.trim().slice(0, maxLen);
+}
+
+function sanitizeCoords(rawCoords: unknown, fallbackLocation: string): DelhiCoords | null {
+  if (rawCoords === null) return null;
+  if (typeof rawCoords === 'object' && rawCoords !== null) {
+    const c = rawCoords as Record<string, unknown>;
+    const lat = Number(c.lat);
+    const lng = Number(c.lng);
+    if (
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180 &&
+      !c.approximate
+    ) {
+      return { lat, lng, approximate: false };
+    }
+  }
+  return fallbackLocation ? resolveDelhiCoords(fallbackLocation) : null;
+}
+
+function sanitizeIncomingReport(raw: unknown): DashboardRequest | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  const id = clampString(obj.id, 64);
+  if (!id) return null;
+  const referenceId = clampString(obj.referenceId, 64, id) || id;
+
+  const rawNeedType = typeof obj.needType === 'string' ? obj.needType.trim() : '';
+  if (!VALID_NEED_TYPES.includes(rawNeedType as NeedType)) return null;
+  const needType = rawNeedType as NeedType;
+
+  const location = clampString(obj.location, 300);
+  const originalTranscript = clampString(obj.originalTranscript, 2000);
+  if (!location && !originalTranscript) return null;
+
+  const rawUrgency = Number(obj.urgencyScore);
+  const urgencyScore = Number.isFinite(rawUrgency)
+    ? Math.max(1, Math.min(5, Math.round(rawUrgency)))
+    : 3;
+
+  const rawStatus = typeof obj.status === 'string' ? obj.status.trim() : 'new';
+  const status: RequestStatus = VALID_REQUEST_STATUSES.includes(rawStatus as RequestStatus)
+    ? (rawStatus as RequestStatus)
+    : 'new';
+
+  const rawCreatedAt = clampString(obj.createdAt, 64);
+  const parsedDate = rawCreatedAt ? new Date(rawCreatedAt) : null;
+  const createdAt =
+    parsedDate && !Number.isNaN(parsedDate.getTime())
+      ? parsedDate.toISOString()
+      : new Date().toISOString();
+
+  const translation_hi = clampString(obj.translation_hi, 2000) || undefined;
+  const translation_en = clampString(obj.translation_en, 2000) || undefined;
+  const detectedLanguageCode = clampString(obj.detectedLanguageCode, 24) || undefined;
+  const detectedLanguageName = clampString(obj.detectedLanguageName, 80) || undefined;
+
+  const rawOfflineMode = typeof obj.offlineMode === 'string' ? obj.offlineMode.trim() : '';
+  const offlineMode: OfflineModeSource | undefined =
+    rawOfflineMode === 'keyword' || rawOfflineMode === 'button' ? rawOfflineMode : undefined;
+
+  const sosTypeLabel = clampString(obj.sosTypeLabel, 120) || undefined;
+  const sosLabel = clampString(obj.sosLabel, 120) || undefined;
+  const rawGpsUpdatedAt = clampString(obj.gpsUpdatedAt, 64);
+  const parsedGpsDate = rawGpsUpdatedAt ? new Date(rawGpsUpdatedAt) : null;
+  const gpsUpdatedAt =
+    parsedGpsDate && !Number.isNaN(parsedGpsDate.getTime())
+      ? parsedGpsDate.toISOString()
+      : undefined;
+
+  return {
+    id,
+    referenceId,
+    needType,
+    peopleCount: clampString(obj.peopleCount, 100, '1') || '1',
+    specialCases: clampString(obj.specialCases, 300, 'कोई विशेष मामला नहीं / None mentioned'),
+    location: location || 'Location: please confirm',
+    ...(typeof obj.locationNeedsConfirmation === 'boolean'
+      ? { locationNeedsConfirmation: obj.locationNeedsConfirmation }
+      : {}),
+    urgencyScore,
+    originalTranscript: originalTranscript || location,
+    ...(translation_hi ? { translation_hi } : {}),
+    ...(translation_en ? { translation_en } : {}),
+    ...(detectedLanguageCode ? { detectedLanguageCode } : {}),
+    ...(detectedLanguageName ? { detectedLanguageName } : {}),
+    createdAt,
+    status,
+    coords: sanitizeCoords(obj.coords, location),
+    ...(obj.isDemo === true ? { isDemo: true } : {}),
+    ...(offlineMode ? { offlineMode } : {}),
+    ...(obj.isSos === true ? { isSos: true } : {}),
+    ...(sosTypeLabel ? { sosTypeLabel } : {}),
+    ...(sosLabel ? { sosLabel } : {}),
+    ...(gpsUpdatedAt ? { gpsUpdatedAt } : {}),
+  };
+}
+
+let reportsStore: DashboardRequest[] = [];
+let demoSeeded = false;
+let persistQueue: Promise<void> = Promise.resolve();
+
+function persistReportsToDisk(): void {
+  const snapshot: PersistedReportsPayload = {
+    demoSeeded,
+    reports: reportsStore,
+  };
+  const serialized = JSON.stringify(snapshot, null, 2);
+  persistQueue = persistQueue
+    .then(async () => {
+      await fs.promises.mkdir(REPORTS_DATA_DIR, { recursive: true });
+      const tmpPath = `${REPORTS_FILE_PATH}.tmp`;
+      await fs.promises.writeFile(tmpPath, serialized, 'utf8');
+      await fs.promises.rename(tmpPath, REPORTS_FILE_PATH);
+    })
+    .catch((err) => {
+      console.error('Failed to persist reports.json:', err);
+    });
+}
+
+function initializeReportsStore(): void {
+  try {
+    fs.mkdirSync(REPORTS_DATA_DIR, { recursive: true });
+    if (fs.existsSync(REPORTS_FILE_PATH)) {
+      const raw = fs.readFileSync(REPORTS_FILE_PATH, 'utf8');
+      const parsed: unknown = JSON.parse(raw);
+
+      if (Array.isArray(parsed)) {
+        reportsStore = parsed
+          .map((item) => sanitizeIncomingReport(item))
+          .filter((item): item is DashboardRequest => item !== null)
+          .slice(0, MAX_STORED_REPORTS);
+        demoSeeded = reportsStore.length > 0;
+      } else if (parsed && typeof parsed === 'object') {
+        const obj = parsed as Partial<PersistedReportsPayload>;
+        const list = Array.isArray(obj.reports) ? obj.reports : [];
+        reportsStore = list
+          .map((item) => sanitizeIncomingReport(item))
+          .filter((item): item is DashboardRequest => item !== null)
+          .slice(0, MAX_STORED_REPORTS);
+        demoSeeded = obj.demoSeeded === true;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read existing reports.json; initializing fresh store:', err);
+    reportsStore = [];
+    demoSeeded = false;
+  }
+
+  // Load Delhi demo reports into the server list once at startup
+  if (!demoSeeded) {
+    const existingIds = new Set(reportsStore.map((r) => r.id));
+    const demoReports = createDelhiDemoRequests().filter((d) => !existingIds.has(d.id));
+    reportsStore = [...reportsStore, ...demoReports].slice(0, MAX_STORED_REPORTS);
+    demoSeeded = true;
+    persistReportsToDisk();
+  }
+}
+
 async function startServer() {
+  initializeReportsStore();
+
   const app = express();
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, demoMode: !isGeminiConfigured() });
+  });
+
+  // Shared Reports API (in-memory + JSON file persistence across devices & restarts)
+  app.get('/api/reports', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ reports: reportsStore });
+  });
+
+  app.post('/api/reports', (req, res) => {
+    const sanitized = sanitizeIncomingReport(req.body);
+    if (!sanitized) {
+      res.status(400).json({ error: 'Invalid report payload' });
+      return;
+    }
+
+    const existingIdx = reportsStore.findIndex((item) => item.id === sanitized.id);
+    let saved: DashboardRequest;
+    if (existingIdx >= 0) {
+      const existing = reportsStore[existingIdx];
+      saved = {
+        ...sanitized,
+        createdAt: existing.createdAt,
+        status: existing.status,
+      };
+      reportsStore[existingIdx] = saved;
+    } else {
+      saved = sanitized;
+      reportsStore = [saved, ...reportsStore].slice(0, MAX_STORED_REPORTS);
+    }
+
+    persistReportsToDisk();
+    res.status(201).json({ report: saved });
+  });
+
+  const handlePatchReport = (req: express.Request, res: express.Response) => {
+    const reportId = clampString(req.params.id, 64);
+    const idx = reportsStore.findIndex((item) => item.id === reportId);
+    if (idx < 0) {
+      res.status(404).json({ error: 'Report not found' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+    const existing = reportsStore[idx];
+    let nextStatus = existing.status;
+
+    if (body.status !== undefined) {
+      const rawStatus = typeof body.status === 'string' ? body.status.trim() : '';
+      if (!VALID_REQUEST_STATUSES.includes(rawStatus as RequestStatus)) {
+        res.status(400).json({ error: 'Invalid status value' });
+        return;
+      }
+      nextStatus = rawStatus as RequestStatus;
+    }
+
+    const nextTranslationHi =
+      typeof body.translation_hi === 'string' && body.translation_hi.trim()
+        ? clampString(body.translation_hi, 2000)
+        : existing.translation_hi;
+    const nextTranslationEn =
+      typeof body.translation_en === 'string' && body.translation_en.trim()
+        ? clampString(body.translation_en, 2000)
+        : existing.translation_en;
+    const allowLocationUpdate =
+      !existing.locationNeedsConfirmation ||
+      existing.isSos === true ||
+      body.coords !== undefined ||
+      body.locationNeedsConfirmation === false;
+    const nextLocation =
+      typeof body.location === 'string' && body.location.trim() && allowLocationUpdate
+        ? clampString(body.location, 300)
+        : existing.location;
+    const nextLocationNeedsConfirmation =
+      typeof body.locationNeedsConfirmation === 'boolean'
+        ? body.locationNeedsConfirmation
+        : existing.locationNeedsConfirmation;
+    const nextSpecialCases =
+      typeof body.specialCases === 'string' && body.specialCases.trim()
+        ? clampString(body.specialCases, 300)
+        : existing.specialCases;
+    const nextCoords =
+      body.coords !== undefined
+        ? sanitizeCoords(body.coords, nextLocation)
+        : typeof body.location === 'string' && (!existing.coords || existing.coords.approximate)
+          ? resolveDelhiCoords(nextLocation)
+          : existing.coords;
+    const rawGpsUpdatedAt = clampString(body.gpsUpdatedAt, 64);
+    const parsedGpsDate = rawGpsUpdatedAt ? new Date(rawGpsUpdatedAt) : null;
+    const nextGpsUpdatedAt =
+      parsedGpsDate && !Number.isNaN(parsedGpsDate.getTime())
+        ? parsedGpsDate.toISOString()
+        : existing.gpsUpdatedAt;
+
+    const updated: DashboardRequest = {
+      ...existing,
+      status: nextStatus,
+      location: nextLocation,
+      ...(typeof nextLocationNeedsConfirmation === 'boolean'
+        ? { locationNeedsConfirmation: nextLocationNeedsConfirmation }
+        : {}),
+      specialCases: nextSpecialCases,
+      coords: nextCoords,
+      ...(nextTranslationHi ? { translation_hi: nextTranslationHi } : {}),
+      ...(nextTranslationEn ? { translation_en: nextTranslationEn } : {}),
+      ...(nextGpsUpdatedAt ? { gpsUpdatedAt: nextGpsUpdatedAt } : {}),
+    };
+
+    reportsStore[idx] = updated;
+    persistReportsToDisk();
+    res.json({ report: updated });
+  };
+
+  app.patch('/api/reports/:id', handlePatchReport);
+  app.patch('/api/reports/:id/status', handlePatchReport);
+
+  app.post('/api/reports/load-demo', (_req, res) => {
+    const nonDemo = reportsStore.filter((item) => !item.isDemo);
+    const demoItems = createDelhiDemoRequests();
+    reportsStore = [...nonDemo, ...demoItems].slice(0, MAX_STORED_REPORTS);
+    demoSeeded = true;
+    persistReportsToDisk();
+    res.json({ reports: reportsStore });
+  });
+
+  app.delete('/api/reports', (_req, res) => {
+    reportsStore = [];
+    demoSeeded = true;
+    persistReportsToDisk();
+    res.json({ reports: reportsStore });
   });
 
   app.post('/api/analyze-emergency', async (req, res) => {
@@ -1061,16 +1688,56 @@ async function startServer() {
         return;
       }
 
-      if (!isGeminiConfigured()) {
-        const demoResult = buildDemoEmergencyAnalysis({
-          rawTranscript,
-          audioBase64,
+      const buildOfflineKeywordResponse = (
+        transcriptText: string,
+        demoModeFlag: boolean,
+      ): EmergencyAnalysis & { offlineMode: 'keyword'; demoMode?: boolean } => {
+        const offlineReport = analyzeWithOfflineKeywords(transcriptText, {
           previousContext,
           preferredLanguageCode,
           gpsLocation,
         });
+        return {
+          transcript: transcriptText,
+          translation_hi: offlineReport.translation_hi || transcriptText,
+          translation_en: offlineReport.translation_en || offlineReport.englishSummary,
+          detectedLanguageCode: offlineReport.detectedLanguageCode,
+          detectedLanguageName: offlineReport.detectedLanguageName,
+          needType: offlineReport.needType,
+          peopleCount: offlineReport.peopleCount,
+          specialCases: offlineReport.specialCases,
+          location: offlineReport.location,
+          isLocationClear: offlineReport.isLocationClear,
+          urgencyScore: offlineReport.urgencyScore,
+          spokenSummary: offlineReport.spokenSummary,
+          speechSummary: offlineReport.speechSummary || offlineReport.spokenSummary,
+          englishSummary: offlineReport.englishSummary,
+          locationFollowUpQuestion: offlineReport.locationFollowUpQuestion,
+          speechFollowUpQuestion:
+            offlineReport.speechFollowUpQuestion || offlineReport.locationFollowUpQuestion,
+          callerLocationExample: offlineReport.callerLocationExample || '',
+          confirmationSpokenMessage: offlineReport.confirmationSpokenMessage,
+          speechConfirmationMessage:
+            offlineReport.speechConfirmationMessage || offlineReport.confirmationSpokenMessage,
+          offlineMode: 'keyword',
+          ...(demoModeFlag ? { demoMode: true } : {}),
+        };
+      };
+
+      if (!isGeminiConfigured()) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.json(demoResult);
+        if (rawTranscript) {
+          res.json(buildOfflineKeywordResponse(rawTranscript, true));
+          return;
+        }
+        // No API key and audio-only input: speech transcription cannot run -> trigger picture buttons offline fallback
+        res.status(503).json({
+          demoMode: true,
+          offlineFallback: true,
+          transcriptionFailed: true,
+          error:
+            'माफ़ कीजिए, आवाज़ समझ नहीं आई। नीचे बटन दबाइए। / Offline mode active — please tap an emergency button below.',
+        });
         return;
       }
 
@@ -1188,23 +1855,98 @@ async function startServer() {
           parsed.spokenSummary ||
             'हमें आपकी मदद की जानकारी मिल गई है। क्या यह जानकारी सही है?',
         ).trim(),
+        speechSummary: toNaturalSpeechText(
+          String(
+            parsed.speechSummary ||
+              parsed.spokenSummary ||
+              'ठीक है, मैंने समझ लिया। मदद भेजी जा रही है। क्या यह सही है?',
+          ),
+          detectedLanguageCode,
+        ),
         englishSummary: String(
           parsed.englishSummary || 'Emergency request received. Please verify the details.',
         ).trim(),
         locationFollowUpQuestion,
+        speechFollowUpQuestion: toNaturalSpeechText(
+          String(parsed.speechFollowUpQuestion || locationFollowUpQuestion),
+          detectedLanguageCode,
+        ),
         callerLocationExample: String(parsed.callerLocationExample || '').trim(),
         confirmationSpokenMessage: String(
           parsed.confirmationSpokenMessage || DEFAULT_HINDI_CONFIRM,
         ).trim(),
+        speechConfirmationMessage: toNaturalSpeechText(
+          String(
+            parsed.speechConfirmationMessage ||
+              parsed.confirmationSpokenMessage ||
+              DEFAULT_HINDI_CONFIRM,
+          ),
+          detectedLanguageCode,
+        ),
       };
 
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.json(result);
     } catch (error) {
       console.error('Error analyzing emergency input:', error);
+      const rawTranscript =
+        typeof req.body?.transcript === 'string' ? req.body.transcript.trim() : '';
+      const previousContext =
+        typeof req.body?.previousContext === 'string' ? req.body.previousContext.trim() : '';
+      const preferredLanguageCode =
+        typeof req.body?.preferredLanguageCode === 'string'
+          ? req.body.preferredLanguageCode.trim()
+          : '';
+      const gpsLocation =
+        typeof req.body?.gpsLocation === 'string' ? req.body.gpsLocation.trim() : '';
+      const partialTranscript =
+        typeof error === 'object' &&
+        error !== null &&
+        'partialTranscript' in error &&
+        typeof (error as { partialTranscript?: unknown }).partialTranscript === 'string'
+          ? (error as { partialTranscript: string }).partialTranscript.trim()
+          : '';
+
+      const fallbackTranscript = rawTranscript || partialTranscript;
+      if (fallbackTranscript) {
+        const offlineReport = analyzeWithOfflineKeywords(fallbackTranscript, {
+          previousContext,
+          preferredLanguageCode,
+          gpsLocation,
+        });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.json({
+          transcript: fallbackTranscript,
+          translation_hi: offlineReport.translation_hi || fallbackTranscript,
+          translation_en: offlineReport.translation_en || offlineReport.englishSummary,
+          detectedLanguageCode: offlineReport.detectedLanguageCode,
+          detectedLanguageName: offlineReport.detectedLanguageName,
+          needType: offlineReport.needType,
+          peopleCount: offlineReport.peopleCount,
+          specialCases: offlineReport.specialCases,
+          location: offlineReport.location,
+          isLocationClear: offlineReport.isLocationClear,
+          urgencyScore: offlineReport.urgencyScore,
+          spokenSummary: offlineReport.spokenSummary,
+          speechSummary: offlineReport.speechSummary || offlineReport.spokenSummary,
+          englishSummary: offlineReport.englishSummary,
+          locationFollowUpQuestion: offlineReport.locationFollowUpQuestion,
+          speechFollowUpQuestion:
+            offlineReport.speechFollowUpQuestion || offlineReport.locationFollowUpQuestion,
+          callerLocationExample: offlineReport.callerLocationExample || '',
+          confirmationSpokenMessage: offlineReport.confirmationSpokenMessage,
+          speechConfirmationMessage:
+            offlineReport.speechConfirmationMessage || offlineReport.confirmationSpokenMessage,
+          offlineMode: 'keyword',
+        });
+        return;
+      }
+
       const formatted = formatUpstreamApiError(error);
       res.status(formatted.status).json({
         error: formatted.error,
+        offlineFallback: true,
+        transcriptionFailed: true,
       });
     }
   });
@@ -1225,6 +1967,9 @@ async function startServer() {
       }
 
       if (!isGeminiConfigured()) {
+        console.warn(
+          '[TTS Fallback] GEMINI_API_KEY is not configured -> client will fall back to browser device voice (speechSynthesis)',
+        );
         res.status(503).json({
           demoMode: true,
           error: 'Voice generation unavailable in Demo Mode',
@@ -1238,11 +1983,65 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.json(audio);
     } catch (error) {
-      console.error('Error generating Gemini TTS audio:', error);
+      const reason = summarizeTtsFailureReason(error);
+      console.error(`[TTS Fallback] /api/tts returning fallback error (${reason})`);
       const status = getErrorStatus(error);
-      res.status(status === 503 || status === 504 ? 503 : 502).json({
+      const httpStatus = status === 429 ? 429 : status === 503 || status === 504 ? 503 : 502;
+      res.status(httpStatus).json({
         error: 'Voice generation unavailable',
       });
+    }
+  });
+
+  app.post('/api/retranslate-summary', async (req, res) => {
+    try {
+      const report =
+        req.body?.report && typeof req.body.report === 'object'
+          ? (req.body.report as Record<string, unknown>)
+          : null;
+      const targetLanguageCode =
+        typeof req.body?.targetLanguageCode === 'string'
+          ? req.body.targetLanguageCode.trim()
+          : 'hi-IN';
+      const targetLanguageName =
+        typeof req.body?.targetLanguageName === 'string'
+          ? req.body.targetLanguageName.trim()
+          : '';
+
+      if (!report) {
+        res.status(400).json({ error: 'Missing emergency report to re-translate.' });
+        return;
+      }
+
+      if (!isGeminiConfigured()) {
+        res.status(503).json({
+          demoMode: true,
+          error: 'Gemini API key not configured',
+        });
+        return;
+      }
+
+      const ai = getAiClient();
+      const translated = await generateSummaryRetranslation(
+        ai,
+        report,
+        targetLanguageCode,
+        targetLanguageName,
+      );
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.json({
+        detectedLanguageCode: targetLanguageCode,
+        detectedLanguageName:
+          targetLanguageName ||
+          TTS_LANGUAGE_NAMES[targetLanguageCode.toLowerCase().split('-')[0]] ||
+          targetLanguageCode,
+        ...translated,
+      });
+    } catch (error) {
+      console.error('Error re-translating summary:', error);
+      const mapped = formatUpstreamApiError(error);
+      res.status(mapped.status).json({ error: mapped.error });
     }
   });
 
@@ -1341,6 +2140,7 @@ async function startServer() {
       'badlo',
       'illai',
       'illa',
+      'kaadu',
       'thavaru',
       'thappu',
       'नहीं',
@@ -1419,7 +2219,11 @@ async function startServer() {
       'confirmed',
       'aam',
       'aama',
+      'aamaa',
       'aamaam',
+      'houdu',
+      'haudu',
+      'avunu',
       'sari',
       'seri',
       'हाँ',
@@ -1466,7 +2270,7 @@ async function startServer() {
       decision: {
         type: Type.STRING,
         description:
-          'Must be strictly one of: "yes" (caller confirms details are correct: e.g. haan, ha, sahi hai, yes, theek hai, ஆம், சரி), "no" (caller says something is wrong/needs change: e.g. nahin, no, galat, இல்லை), or "unclear" (inaudible, ambiguous, or unrelated).',
+          'Must be strictly one of: "yes" (caller confirms details are correct: e.g. haan, ha, sahi hai, yes, theek hai, houdu, haudu, avunu, aamaa, ஆம், சரி), "no" (caller says something is wrong/needs change: e.g. nahin, no, galat, illa, kaadu, illai, இல்லை), or "unclear" (inaudible, ambiguous, or unrelated).',
       },
     },
     required: ['transcript', 'decision'],
@@ -1530,20 +2334,14 @@ async function startServer() {
       }
       parts.push({
         text: audioBase64
-          ? `The caller (language: ${languageCode}) was asked "Is this emergency summary correct?". Transcribe what they said verbatim in their language and classify decision as "yes", "no", or "unclear". Treat haan, ha, sahi hai, yes, theek hai, ஆம், சரி as "yes". Treat nahin, no, galat, இல்லை, wrong as "no".`
+          ? `The caller (language: ${languageCode}) was asked "Is this emergency summary correct?". Transcribe what they said verbatim in their language and classify decision as "yes", "no", or "unclear". Treat haan, ha, sahi hai, yes, theek hai, houdu, haudu, avunu, aamaa, ஆம், சரி as "yes". Treat nahin, no, galat, illa, kaadu, illai, இல்லை, wrong as "no".`
           : `The caller (language: ${languageCode}) answered "${rawTranscript}" when asked "Is this emergency summary correct?". Classify decision as "yes", "no", or "unclear".`,
       });
 
-      const attempts = [
-        { model: 'gemini-4-hydrogen', useLowThinking: true, timeoutMs: 9000, backoffMs: 250 },
-        { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 9000, backoffMs: 600 },
-        { model: 'gemini-3.1-flash-lite', useLowThinking: false, timeoutMs: 10000, backoffMs: 0 },
-      ];
-
       let parsed: { transcript?: string; decision?: string } | null = null;
       let lastError: unknown;
-      for (let i = 0; i < attempts.length; i += 1) {
-        const attempt = attempts[i];
+      for (let i = 0; i < GEMINI_RELIABLE_ATTEMPTS.length; i += 1) {
+        const attempt = GEMINI_RELIABLE_ATTEMPTS[i];
         try {
           const response = await withTimeout(
             ai.models.generateContent({
@@ -1573,10 +2371,18 @@ async function startServer() {
             };
             break;
           }
+          const parseErr = new Error(`Invalid JSON from ${attempt.model}`) as Error & {
+            status?: number;
+          };
+          parseErr.status = 502;
+          throw parseErr;
         } catch (err) {
           lastError = err;
-          if (i < attempts.length - 1 && attempt.backoffMs > 0) {
-            await new Promise((r) => setTimeout(r, attempt.backoffMs));
+          if (!shouldRetryOrFallback(err) || i === GEMINI_RELIABLE_ATTEMPTS.length - 1) {
+            break;
+          }
+          if (attempt.retryDelayAfterMs > 0) {
+            await new Promise((r) => setTimeout(r, attempt.retryDelayAfterMs));
           }
         }
       }
@@ -1793,6 +2599,28 @@ async function startServer() {
         ? `Updated summary: ${needMeta.en} needed for ${peopleCount} people at ${locEn}. Is this correct?`
         : `अपडेट की गई जानकारी: आपको ${needMeta.hi} चाहिए, ${peopleCount} लोग हैं, स्थान ${locHi}। क्या यह जानकारी सही है?`;
 
+    const spokenPeopleHi =
+      peopleCount === MANY_PEOPLE_LABEL
+        ? 'कई लोग'
+        : `${numberToSpokenWords(Number(peopleCount) || 1, 'hi-IN')} लोग`;
+    const spokenPeopleEn =
+      peopleCount === MANY_PEOPLE_LABEL
+        ? 'many people'
+        : `${numberToSpokenWords(Number(peopleCount) || 1, 'en-IN')} people`;
+    const spokenPeopleTa =
+      peopleCount === MANY_PEOPLE_LABEL
+        ? 'பல பேர்'
+        : `${numberToSpokenWords(Number(peopleCount) || 1, 'ta-IN')} பேர்`;
+
+    const speechSummary = toNaturalSpeechText(
+      isTamil
+        ? `சரி, மாற்றிவிட்டேன். ${locEn} பகுதியில் ${spokenPeopleTa} உள்ளனர். ${needMeta.ta} அனுப்பப்படுகிறது. இப்போது சரியா?`
+        : isEnglish
+          ? `Alright, I have updated that. ${spokenPeopleEn} need ${needMeta.en.toLowerCase()} at ${locEn}. Help is being arranged. Is this right now?`
+          : `ठीक है, मैंने बदल दिया है। ${locHi} में ${spokenPeopleHi} हैं। ${needMeta.hi} के लिए मदद भेजी जा रही है। क्या अब यह सही है?`,
+      langCode,
+    );
+
     const englishSummary = `Updated summary: ${needMeta.en} needed for ${peopleCount} people (${specialCases.split('/').pop()?.trim() || 'none'}) at ${locEn}. Is this correct?`;
 
     const updatedOriginal = origTranscript
@@ -1818,13 +2646,30 @@ async function startServer() {
       isLocationClear,
       urgencyScore: Math.min(5, Math.max(1, urgencyScore)),
       spokenSummary,
+      speechSummary,
       englishSummary,
       locationFollowUpQuestion: String(
         currentReport.locationFollowUpQuestion || DEFAULT_HINDI_FOLLOWUP,
       ),
+      speechFollowUpQuestion: toNaturalSpeechText(
+        String(
+          currentReport.speechFollowUpQuestion ||
+            currentReport.locationFollowUpQuestion ||
+            DEFAULT_HINDI_FOLLOWUP,
+        ),
+        langCode,
+      ),
       callerLocationExample: String(currentReport.callerLocationExample || ''),
       confirmationSpokenMessage: String(
         currentReport.confirmationSpokenMessage || DEFAULT_HINDI_CONFIRM,
+      ),
+      speechConfirmationMessage: toNaturalSpeechText(
+        String(
+          currentReport.speechConfirmationMessage ||
+            currentReport.confirmationSpokenMessage ||
+            DEFAULT_HINDI_CONFIRM,
+        ),
+        langCode,
       ),
     };
   }
@@ -1887,7 +2732,7 @@ async function startServer() {
             : `The caller was asked "What is wrong? Please say it" and replied: "${rawTranscript}". Put this reply in "transcript".`,
           `Update ONLY the specific detail(s) the caller corrected (such as peopleCount, location, specialCases, needType, or urgencyScore). Keep EVERY OTHER FIELD from the existing report completely unchanged!`,
           `Keep "location" and "specialCases" strictly in Hindi (Devanagari) and English ONLY as "<Hindi> / <English>".`,
-          `Keep "detectedLanguageCode" as "${langCode}" and write "spokenSummary" and "confirmationSpokenMessage" in that same language.`,
+          `Keep "detectedLanguageCode" as "${langCode}" and write "spokenSummary", "speechSummary", "confirmationSpokenMessage", and "speechConfirmationMessage" in that same language. Make "speechSummary" short, warm, and conversational in that language ONLY with no labels, slashes, brackets, emojis, or digits (write numbers naturally as words).`,
           `Update "translation_hi" and "translation_en" to reflect the full request with the caller's correction included.`,
         ].join('\n'),
       });
@@ -1942,6 +2787,16 @@ async function startServer() {
         spokenSummary: String(
           parsed.spokenSummary || currentReport.spokenSummary || '',
         ).trim(),
+        speechSummary: toNaturalSpeechText(
+          String(
+            parsed.speechSummary ||
+              parsed.spokenSummary ||
+              currentReport.speechSummary ||
+              currentReport.spokenSummary ||
+              '',
+          ),
+          langCode,
+        ),
         englishSummary: String(
           parsed.englishSummary || currentReport.englishSummary || '',
         ).trim(),
@@ -1950,6 +2805,16 @@ async function startServer() {
             currentReport.locationFollowUpQuestion ||
             DEFAULT_HINDI_FOLLOWUP,
         ).trim(),
+        speechFollowUpQuestion: toNaturalSpeechText(
+          String(
+            parsed.speechFollowUpQuestion ||
+              parsed.locationFollowUpQuestion ||
+              currentReport.speechFollowUpQuestion ||
+              currentReport.locationFollowUpQuestion ||
+              DEFAULT_HINDI_FOLLOWUP,
+          ),
+          langCode,
+        ),
         callerLocationExample: String(
           parsed.callerLocationExample || currentReport.callerLocationExample || '',
         ).trim(),
@@ -1958,6 +2823,16 @@ async function startServer() {
             currentReport.confirmationSpokenMessage ||
             DEFAULT_HINDI_CONFIRM,
         ).trim(),
+        speechConfirmationMessage: toNaturalSpeechText(
+          String(
+            parsed.speechConfirmationMessage ||
+              parsed.confirmationSpokenMessage ||
+              currentReport.speechConfirmationMessage ||
+              currentReport.confirmationSpokenMessage ||
+              DEFAULT_HINDI_CONFIRM,
+          ),
+          langCode,
+        ),
       };
 
       res.setHeader('Content-Type', 'application/json; charset=utf-8');

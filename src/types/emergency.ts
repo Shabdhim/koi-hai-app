@@ -1,4 +1,5 @@
 export type NeedType = 'rescue' | 'medical' | 'food' | 'water' | 'shelter' | 'police';
+export type OfflineModeSource = 'keyword' | 'button';
 
 export interface EmergencyReport {
   needType: NeedType;
@@ -9,6 +10,7 @@ export interface EmergencyReport {
   locationNeedsConfirmation?: boolean;
   urgencyScore: number;
   spokenSummary: string;
+  speechSummary?: string;
   englishSummary: string;
   originalTranscript: string;
   translation_hi?: string;
@@ -16,8 +18,11 @@ export interface EmergencyReport {
   detectedLanguageCode: string;
   detectedLanguageName: string;
   locationFollowUpQuestion: string;
+  speechFollowUpQuestion?: string;
   callerLocationExample?: string;
   confirmationSpokenMessage: string;
+  speechConfirmationMessage?: string;
+  offlineMode?: OfflineModeSource;
 }
 
 export type RequestStatus = 'new' | 'dispatched' | 'resolved';
@@ -44,12 +49,19 @@ export interface DashboardRequest {
   detectedLanguageName?: string;
   createdAt: string;
   status: RequestStatus;
-  coords: DelhiCoords;
+  coords: DelhiCoords | null;
   isDemo?: boolean;
+  offlineMode?: OfflineModeSource;
+  isSos?: boolean;
+  sosTypeLabel?: string;
+  sosLabel?: string;
+  gpsUpdatedAt?: string;
 }
 
 export const LOCATION_FOLLOWUP_HINDI = 'आप किस गांव, मोहल्ले या मुख्य सड़क के पास हैं?';
 export const LOCATION_FOLLOWUP_ENGLISH = 'Which village, neighborhood, or main road are you near?';
+export const CONFIRMATION_MESSAGE_HINDI =
+  'आपकी जानकारी पक्की हो गई है। कृपया शांत रहें और ज़रूरत हो तो 112 पर कॉल करें।';
 export const LOCATION_PLEASE_CONFIRM_LABEL = 'Location: please confirm';
 export const MANY_PEOPLE_LABEL = 'कई / Many (exact number unknown)';
 export const MAX_LOCATION_FOLLOWUPS = 2;
@@ -221,16 +233,12 @@ export function buildEnglishSummaryFromReport(
   return `${category.english} needed for ${peoplePhrase} ${locationClause} Urgency ${urgency.score}/5 (${urgency.english}). Is this correct?`;
 }
 
-export function buildSpokenSummaryFromReport(
+export function buildHindiSummaryFromReport(
   report: Pick<
     EmergencyReport,
-    'needType' | 'peopleCount' | 'specialCases' | 'location' | 'urgencyScore' | 'detectedLanguageCode'
+    'needType' | 'peopleCount' | 'specialCases' | 'location' | 'urgencyScore'
   >,
 ): string {
-  if (report.detectedLanguageCode.toLowerCase().startsWith('en')) {
-    return buildEnglishSummaryFromReport(report);
-  }
-
   const category = NEED_CATEGORIES[report.needType];
   const urgency = URGENCY_LEVELS[report.urgencyScore] ?? URGENCY_LEVELS[3];
 
@@ -263,4 +271,17 @@ export function buildSpokenSummaryFromReport(
       : '';
 
   return `${locationPart}${peoplePart}${category.hindi} की मदद चाहिए। ${specialPart}${confirmLocationNote}गंभीरता स्तर 5 में से ${urgency.score} (${urgency.hindi}) है। क्या यह जानकारी सही है?`;
+}
+
+export function buildSpokenSummaryFromReport(
+  report: Pick<
+    EmergencyReport,
+    'needType' | 'peopleCount' | 'specialCases' | 'location' | 'urgencyScore' | 'detectedLanguageCode'
+  >,
+): string {
+  if (report.detectedLanguageCode.toLowerCase().startsWith('en')) {
+    return buildEnglishSummaryFromReport(report);
+  }
+
+  return buildHindiSummaryFromReport(report);
 }

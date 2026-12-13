@@ -11,6 +11,7 @@ import {
   buildSpokenSummaryFromReport,
 } from '../types/emergency';
 import { formatBilingual, getCallerUiStrings } from '../data/callerTranslations';
+import { buildNaturalSpeechSummary } from '../utils/speechFormatter';
 import { NeedIcon } from './EmergencyCard';
 
 interface EditEmergencyFormProps {
@@ -110,6 +111,7 @@ export function EditEmergencyForm({ report, onSave, onCancel }: EditEmergencyFor
       englishSummary: '',
     };
     cleanedReport.spokenSummary = buildSpokenSummaryFromReport(cleanedReport);
+    cleanedReport.speechSummary = buildNaturalSpeechSummary(cleanedReport);
     cleanedReport.englishSummary = buildEnglishSummaryFromReport(cleanedReport);
     onSave(cleanedReport);
   };

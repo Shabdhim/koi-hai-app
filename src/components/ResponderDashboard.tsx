@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  CloudOff,
   Database,
   Languages,
   Loader2,
@@ -19,11 +20,19 @@ import {
   RequestStatus,
   URGENCY_LEVELS,
 } from '../types/emergency';
+import {
+  FACILITIES_DATA_DISCLAIMER,
+  FACILITY_TYPE_META,
+  findNearestHelp,
+  formatDistanceKm,
+} from '../data/emergencyFacilities';
 import { DelhiIncidentMap } from './DelhiIncidentMap';
 import { NeedIcon } from './EmergencyCard';
 
 interface ResponderDashboardProps {
   requests: DashboardRequest[];
+  newlyArrivedIds?: string[];
+  pendingSyncIds?: string[];
   onUpdateStatus: (id: string, status: RequestStatus) => void;
   onSaveTranslation: (
     id: string,
@@ -72,6 +81,15 @@ function getUrgencyCardStyle(request: DashboardRequest): {
       urgencyBadgeText: 'हल हुआ · Resolved',
     };
   }
+  if (request.isSos) {
+    return {
+      headerBg: 'bg-[#7F1D1D]',
+      headerText: 'text-white',
+      bodyBg: 'bg-[#FEF2F2]',
+      borderClass: 'border-[#DC2626]',
+      urgencyBadgeText: '5 / 5 · अत्यंत गंभीर / Critical',
+    };
+  }
   if (request.urgencyScore >= 5) {
     return {
       headerBg: 'bg-[#DC2626]',
@@ -111,6 +129,8 @@ function getUrgencyCardStyle(request: DashboardRequest): {
 
 export function ResponderDashboard({
   requests,
+  newlyArrivedIds = [],
+  pendingSyncIds = [],
   onUpdateStatus,
   onSaveTranslation,
   onLoadDemoData,
@@ -221,6 +241,11 @@ export function ResponderDashboard({
       const bResolved = b.status === 'resolved' ? 1 : 0;
       if (aResolved !== bResolved) return aResolved - bResolved;
 
+      // Active SOS reports always appear at the very top
+      const aSos = a.isSos ? 1 : 0;
+      const bSos = b.isSos ? 1 : 0;
+      if (aSos !== bSos) return bSos - aSos;
+
       // Highest urgency at the top (5 -> 4 -> 3 -> 2 -> 1)
       if (b.urgencyScore !== a.urgencyScore) return b.urgencyScore - a.urgencyScore;
 
@@ -266,6 +291,18 @@ export function ResponderDashboard({
             <span className="text-[#B91C1C]">{criticalCount} अति गंभीर (4–5) / High Priority</span>
             <span aria-hidden="true">·</span>
             <span>{resolvedCount} हल / Resolved</span>
+            {pendingSyncIds.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#FEF08A] text-[#0A0A0A] border border-[#0A0A0A] text-xs font-extrabold"
+                >
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Offline – will sync</span>
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -378,6 +415,8 @@ export function ResponderDashboard({
             const category = NEED_CATEGORIES[req.needType];
             const isResolved = req.status === 'resolved';
             const isHighlighted = selectedPinId === req.id;
+            const isNewlyArrived = newlyArrivedIds.includes(req.id);
+            const isPendingOffline = pendingSyncIds.includes(req.id);
 
             return (
               <article
@@ -386,21 +425,53 @@ export function ResponderDashboard({
                 onClick={() => setSelectedPinId(req.id)}
                 className={`rounded-3xl border-2 overflow-hidden transition-colors ${style.borderClass} ${style.bodyBg} ${
                   isResolved ? 'opacity-80' : ''
-                } ${isHighlighted ? 'ring-4 ring-[#0A0A0A]/30' : ''}`}
+                } ${isHighlighted ? 'ring-4 ring-[#0A0A0A]/30' : ''} ${
+                  isNewlyArrived ? 'animate-new-report' : ''
+                }`}
               >
                 {/* Urgency Colour Header Bar */}
                 <div
                   className={`${style.headerBg} ${style.headerText} px-5 py-3.5 sm:px-6 flex flex-wrap items-center justify-between gap-2`}
                 >
                   <div className="flex flex-wrap items-center gap-2.5">
+                    {req.isSos && (
+                      <span className="px-2.5 py-0.5 rounded-md bg-[#DC2626] text-white border-2 border-white text-xs sm:text-sm font-black uppercase tracking-wider shadow-sm">
+                        SOS
+                      </span>
+                    )}
                     <span className="text-lg sm:text-xl font-extrabold tabular-nums">
                       {req.referenceId}
                     </span>
+                    {req.isSos && (
+                      <span className="px-2 py-0.5 rounded-md bg-white text-[#991B1B] border border-[#0A0A0A] text-xs font-extrabold">
+                        {req.sosLabel || 'SOS – no voice'}
+                      </span>
+                    )}
+                    {isNewlyArrived && (
+                      <span className="px-2 py-0.5 rounded-md bg-[#FEF08A] text-[#0A0A0A] border border-[#0A0A0A] text-xs font-extrabold uppercase tracking-wide">
+                        नया / NEW
+                      </span>
+                    )}
+                    {isPendingOffline && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#FEF08A] text-[#0A0A0A] border border-[#0A0A0A] text-xs font-extrabold">
+                        <CloudOff className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>Offline – will sync</span>
+                      </span>
+                    )}
+                    {req.offlineMode && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-neutral-200 text-neutral-800 border border-neutral-400 text-xs font-bold">
+                        {req.offlineMode === 'button'
+                          ? 'Offline mode – button'
+                          : 'Offline mode – keyword match'}
+                      </span>
+                    )}
                     <span aria-hidden="true">·</span>
                     <span className="inline-flex items-center gap-1.5 text-lg sm:text-xl font-extrabold">
                       <NeedIcon needType={req.needType} className="w-5 h-5 shrink-0" />
                       <span>
-                        {category.hindi} / {category.english}
+                        {req.isSos
+                          ? req.sosTypeLabel || 'Rescue – Trapped (SOS)'
+                          : `${category.hindi} / ${category.english}`}
                       </span>
                     </span>
                   </div>
@@ -444,19 +515,107 @@ export function ResponderDashboard({
                   {/* Location */}
                   <div
                     className={`rounded-2xl p-3.5 border ${
-                      req.locationNeedsConfirmation && !isResolved
+                      (!req.coords || req.locationNeedsConfirmation) && !isResolved
                         ? 'bg-[#FEF08A] border-[#0A0A0A] text-[#0A0A0A]'
                         : 'bg-white/80 border-neutral-300'
                     }`}
                   >
-                    <div className="flex items-center gap-1.5 text-sm font-bold text-[#334155]">
-                      <MapPin className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>स्थान / Location</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-sm font-bold text-[#334155]">
+                        <MapPin className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>स्थान / Location</span>
+                      </div>
+                      {!req.coords && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-[#0A0A0A] text-[#FEF08A] text-xs font-extrabold">
+                          स्थान अपुष्ट / Location unconfirmed
+                        </span>
+                      )}
                     </div>
                     <p className="text-lg sm:text-xl font-extrabold mt-0.5 leading-snug">
                       {req.location}
                     </p>
+                    {req.isSos && req.gpsUpdatedAt && (
+                      <p className="text-xs font-bold text-[#475569] mt-1 tabular-nums">
+                        GPS अपडेट / Last GPS update: {formatRequestTime(req.gpsUpdatedAt)}
+                      </p>
+                    )}
                   </div>
+
+                  {/* Nearest Help Routing (Haversine straight-line distance) */}
+                  {req.coords && (() => {
+                    const nearest = findNearestHelp(req.coords, req);
+                    const rows = [
+                      { key: 'hospital' as const, item: nearest.hospital },
+                      { key: 'police' as const, item: nearest.police },
+                      { key: 'fire' as const, item: nearest.fire },
+                    ];
+                    return (
+                      <div
+                        className="bg-white border-2 border-neutral-300 rounded-2xl p-3.5 space-y-2.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs sm:text-sm font-extrabold text-[#0A0A0A]">
+                            नज़दीकी मदद / Nearest Help (straight-line)
+                          </span>
+                          <span className="text-[11px] font-semibold text-[#475569]">
+                            {FACILITIES_DATA_DISCLAIMER}
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          {rows.map(({ key, item }) => {
+                            const meta = FACILITY_TYPE_META[key];
+                            const isPrimary = nearest.primaryType === key;
+                            const distKm = formatDistanceKm(item.distanceKm);
+                            return (
+                              <div
+                                key={key}
+                                className={`rounded-xl p-2.5 border-2 transition-colors ${
+                                  isPrimary
+                                    ? 'bg-[#FEF9C3] border-[#0A0A0A]'
+                                    : 'bg-[#F8FAFC] border-neutral-200'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#0A0A0A]">
+                                    <span
+                                      className={`w-5 h-5 rounded text-white text-[11px] font-extrabold inline-flex items-center justify-center shrink-0 ${meta.pinBgClass}`}
+                                    >
+                                      {meta.shortBadge}
+                                    </span>
+                                    <span>
+                                      {meta.hindi} / {meta.english}
+                                    </span>
+                                  </span>
+                                  <span className="text-xs sm:text-sm font-extrabold text-[#0A0A0A] tabular-nums whitespace-nowrap">
+                                    {distKm} km
+                                  </span>
+                                </div>
+                                <p className="text-sm font-extrabold text-[#0A0A0A] mt-1 leading-snug">
+                                  {item.facility.name}
+                                </p>
+                                <div className="flex flex-wrap items-center justify-between gap-1 mt-1 text-xs font-semibold text-[#334155]">
+                                  <span>{item.facility.area}</span>
+                                  <a
+                                    href={`tel:${item.facility.phone}`}
+                                    className="font-extrabold text-[#0A0A0A] underline tabular-nums"
+                                  >
+                                    ☎ {item.facility.phone}
+                                  </a>
+                                </div>
+                                {isPrimary && (
+                                  <p className="mt-1.5 text-[11px] font-extrabold text-[#0A0A0A]">
+                                    ★ प्राथमिकता / Recommended for this emergency
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Original Spoken Text */}
                   <div className="bg-white/90 border border-neutral-300 rounded-2xl p-3.5">
